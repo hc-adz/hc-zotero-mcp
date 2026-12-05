@@ -209,7 +209,7 @@ With changes on, the AI can:
 
 | Tool | What it does |
 |---|---|
-| `add_item` | Adds items. It looks up the DOI, ISBN, arXiv ID, PubMed ID or SSRN ID with Zotero's own translators (the same as Zotero's **Add Item by Identifier** button), then tries to attach an open-access PDF. |
+| `add_item` | Adds items. It looks up the DOI, ISBN, arXiv ID, PubMed ID or SSRN ID with Zotero's own translators (the same as Zotero's **Add Item by Identifier** button), then tries to attach an open-access PDF. When there's no automatic download, the AI can pass the file itself (see [Attaching your own PDF](#attaching-your-own-pdf-or-epub)). |
 | `add_note` | Adds a note to an item. |
 | `organize_items` | Adds tags to items and adds items to existing collections. |
 | `update_fields` | Edits an item's fields or authors. |
@@ -235,6 +235,26 @@ How adding works:
   - A journal article the AI gave no DOI for (common for older articles) gets the line **No DOI
     provided by LLM** in Extra.
 - **Network problem?** Nothing is added; the AI is told to try again later.
+
+### Attaching your own PDF or EPUB
+
+When Zotero can't find a PDF itself (paywalled papers, reports, books), the AI can attach one when it
+adds the item, with `attachments` on `add_item`:
+
+- `{ "path": "C:\Users\you\Downloads\paper.pdf" }`: a file already on your computer. Zotero
+  copies it into its storage; the original stays where it is.
+- `{ "url": "https://example.org/paper.pdf" }`: a direct link to a PDF that needs no login.
+
+Up to 3 files per item, 100 MB each. The plugin checks the file's contents, not its name: only a real
+PDF (or an `.epub` that is a real EPUB) is accepted, so a login page saved as `paper.pdf` is refused.
+A bad **path** adds nothing at all. A **link** that fails (a login page, a 404) keeps the item and tells
+the AI the file wasn't attached. A duplicate item is never added, so its files aren't either. When you
+supply a file, Zotero's automatic PDF search is skipped.
+
+Because the AI chooses the path, a tricked AI could try to attach a private PDF, and Zotero would sync
+it to zotero.org if you sync files. Keep the tool on **Allow once** and check the `attachments` before
+approving. Links must be public http(s) addresses: this computer, private networks and links with a
+login in them are refused.
 
 Edits only replace a value that's already filled in if the AI explicitly asks to, and the result shows
 the old and new values.
@@ -333,8 +353,8 @@ annotations, and Zotero's full-text index:
 - **SELECT only.** Every SQL statement is hard-coded and passed through a guard that rejects anything that isn't a single `SELECT`. The guard checks for write keywords, `PRAGMA`, `ATTACH`, and statement separators. User input only ever reaches SQL as bound parameters. The only values inlined into SQL are integer IDs that have been validated.
 - **Changes never use SQL.** When changes are on, they go through Zotero's own object API, the same code Zotero's interface uses, so Zotero's own checks and sync apply as usual. They're off by default, limited to My Library, and only ever add or edit: nothing can be deleted.
 - **No new connections.** Queries run on Zotero's own connection (`Zotero.DB`). Zotero opens `zotero.sqlite` with an exclusive lock, so this plugin can't add lock contention or open a competing connection.
-- **Files.** With changes off, the plugin never writes files. With changes on, it writes its change log, and Zotero saves any PDF it attaches, as it would for its own **Find Full Text**.
-- **Network.** With changes off, the plugin never contacts the internet. Adding an item by identifier uses Zotero's translators, which contact services such as Crossref, DataCite, library catalogues and PubMed, and Zotero's open-access PDF search; the plugin also asks doi.org whether a DOI exists. This is the same as using Zotero's own **Add Item by Identifier**.
+- **Files.** With changes off, the plugin never writes files. With changes on, it writes its change log, and Zotero saves any PDF it attaches, as it would for its own **Find Full Text**. When the AI passes a `path`, the plugin reads that file (first to check it is a PDF/EPUB, then Zotero copies it); it never reads other files.
+- **Network.** With changes off, the plugin never contacts the internet. Attaching a `url` downloads that link directly from your computer. Adding an item by identifier uses Zotero's translators, which contact services such as Crossref, DataCite, library catalogues and PubMed, and Zotero's open-access PDF search; the plugin also asks doi.org whether a DOI exists. This is the same as using Zotero's own **Add Item by Identifier**.
 - **Loopback only.** The socket binds to `127.0.0.1`, so other computers can't reach it. Requests with a non-loopback `Host` header are rejected, which protects against DNS rebinding.
 - **Web pages can't call it.** Requests with any non-loopback `Origin` header, including `Origin: null`, are rejected, and the body must be sent as exactly `application/json`, which browsers only allow after a check this server never approves.
 - **Optional bearer token.** See [Configuration](#configuration). The token mainly matters if other people use your computer; a program already running as you could also read Zotero's files directly.

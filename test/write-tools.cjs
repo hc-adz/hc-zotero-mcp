@@ -100,7 +100,7 @@ function buildDb(file) {
 // ------------------------------------------------------------------ fake write layer
 function fakeWrites(env) {
 	const calls = [];
-	const state = { enabled: true, lookups: {}, doi: {} };
+	const state = { enabled: true, lookups: {}, doi: {}, downloads: {} };
 	Object.assign(env, {
 		calls,
 		state,
@@ -125,7 +125,27 @@ function fakeWrites(env) {
 		async saveTranslated(a) { calls.push(["saveTranslated", a]); return ["TRAN2345"]; },
 		async doiStatus(doi) { calls.push(["doiStatus", doi]); return state.doi[doi] || "registered"; },
 		async findFile(a) { calls.push(["findFile", a]); return { status: "notFound" }; },
-		async appendChangeLog(e) { calls.push(["log", e]); }
+		async fileHead(p, n) {
+				if (!fs.existsSync(p)) return { exists: false, isFile: false, size: 0, bytes: null };
+				const st = fs.statSync(p);
+				if (!st.isFile()) return { exists: true, isFile: false, size: 0, bytes: null };
+				const fd = fs.openSync(p, "r");
+				const buf = Buffer.alloc(Math.min(n, st.size));
+				fs.readSync(fd, buf, 0, buf.length, 0);
+				fs.closeSync(fd);
+				return { exists: true, isFile: true, size: st.size, bytes: new Uint8Array(buf) };
+			},
+			async downloadToTemp(url, o) {
+				calls.push(["downloadToTemp", url, o]);
+				const d = state.downloads[url];
+				if (!d) throw new Error("Couldn't download the link: 404");
+				const tmp = path.join(os.tmpdir(), "hc-mcp-test-" + Math.random().toString(36).slice(2) + ".download");
+				fs.writeFileSync(tmp, d);
+				return { path: tmp, size: d.length };
+			},
+			async removeFile(p) { calls.push(["removeFile", p]); fs.rmSync(p, { force: true }); },
+			async attachFile(a) { calls.push(["attachFile", a]); return { key: "ATT" + (calls.length + "").padStart(5, "2"), contentType: a.contentType }; },
+			async appendChangeLog(e) { calls.push(["log", e]); }
 	});
 	return env;
 }
@@ -466,6 +486,120 @@ function fakeWrites(env) {
 		assert.match((await call("update_fields", { key: "EEEE2345", fields: { volume: "1" } }, { expectError: true })).error, /My Library/);
 		assert.match((await call("update_fields", { key: "AAAA2345" }, { expectError: true })).error, /fields/);
 		assert.equal(writes().length, 1);
+	});
+
+	// ---------------------------------------------------------------- attachments
+	const PDF = Buffer.from("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n");
+	const goodPdf = path.join(dir, "paper.pdf");
+	const fakePdf = path.join(dir, "fake.pdf");
+	const epub = path.join(dir, "book.epub");
+	fs.writeFileSync(goodPdf, PDF);
+	fs.writeFileSync(fakePdf, "<html><body>Please log in</body></html>");
+	fs.writeFileSync(epub, Buffer.concat([Buffer.from([0x50, 0x4B, 3, 4]), Buffer.from("mimetypeapplication/epub+zip")]));
+	const meta1 = { itemType: "journalArticle", title: "A paper with no easy download", creators: [{ firstName: "A", lastName: "Writer" }], date: "2022" };
+
+	await test("add_item: a local PDF is attached, the automatic PDF search is skipped, and it is logged", async () => {
+		const r = await call("add_item", { metadata: meta1, attachments: [{ path: goodPdf }] });
+		const res = r.results[0];
+		assert.equal(res.status, "added");
+		assert.equal(res.attachments[0].status, "attached");
+		assert.equal(res.attachments[0].source, "path");
+		const w = writes();
+		assert.deepEqual(w.map(c => c[0]), ["createItem", "attachFile"]);
+		assert.equal(w[1][1].path, goodPdf);
+		assert.equal(w[1][1].parentKey, "NEWI2345");
+		assert.equal(w[1][1].contentType, "application/pdf");
+		assert.equal(w[1][1].title, "Full Text PDF");
+		assert.ok(!w[1][1].owned, "the user's own file is never treated as a temp file");
+		const log = env.calls.find(c => c[0] === "log")[1];
+		assert.equal(log.items[0].attachments[0].path, goodPdf);
+	});
+
+	await test("add_item: an EPUB is accepted, and works together with a looked-up item and custom title", async () => {
+		env.state.lookups[JSON.stringify({ DOI: "10.5555/att.1" })] = found("Teaching with AI", { DOI: "10.5555/att.1" });
+		const r = await call("add_item", { identifier: "10.5555/att.1", title: "Teaching with AI",
+			attachments: [{ path: epub, title: "My copy" }, { path: goodPdf }] });
+		const w = writes();
+		assert.deepEqual(w.map(c => c[0]), ["saveTranslated", "attachFile", "attachFile"]);
+		assert.equal(w[1][1].contentType, "application/epub+zip");
+		assert.equal(w[1][1].title, "My copy");
+		assert.equal(r.results[0].attachments.length, 2);
+	});
+
+	await test("add_item: a file that isn't really a PDF adds nothing at all", async () => {
+		const r = await call("add_item", { metadata: meta1, attachments: [{ path: fakePdf }] });
+		assert.equal(r.added, 0);
+		assert.match(r.results[0].error, /Only PDF and EPUB/);
+		assert.equal(writes().length, 0);
+	});
+
+	await test("add_item: missing files, folders, empty files and non-absolute paths add nothing", async () => {
+		const empty = path.join(dir, "empty.pdf");
+		fs.writeFileSync(empty, "");
+		for (const [p, re] of [[path.join(dir, "nope.pdf"), /File not found/], [dir, /Not a file/], [empty, /empty/],
+			["paper.pdf", /absolute path/], ["\\\\server\\share\\a.pdf", /absolute path/], ["file:///etc/passwd", /absolute path/], ["//server/share/a.pdf", /absolute path/]]) {
+			const r = await call("add_item", { metadata: meta1, attachments: [{ path: p }] });
+			assert.match(r.results[0].error, re, p);
+		}
+		assert.equal(writes().length, 0);
+	});
+
+	await test("add_item: each attachment needs exactly one of path/url, and at most three per item", async () => {
+		assert.match((await call("add_item", { metadata: meta1, attachments: [{}] })).results[0].error, /exactly one/);
+		assert.match((await call("add_item", { metadata: meta1, attachments: [{ path: goodPdf, url: "https://example.org/a.pdf" }] })).results[0].error, /exactly one/);
+		assert.match((await call("add_item", { metadata: meta1, attachments: [{ path: goodPdf }, { path: goodPdf }, { path: goodPdf }, { path: goodPdf }] })).results[0].error, /At most 3/);
+		assert.equal(writes().length, 0);
+	});
+
+	await test("add_item: links to this computer or a private network are refused", async () => {
+		for (const u of ["http://localhost:37119/x.pdf", "http://127.0.0.1/a.pdf", "http://[::1]/a.pdf", "http://192.168.1.5/a.pdf", "http://10.0.0.2/a.pdf",
+			"http://169.254.169.254/latest", "http://2130706433/a.pdf", "http://intranet/a.pdf", "http://printer.local/a.pdf", "ftp://example.org/a.pdf",
+			"file:///C:/secret.pdf", "https://user:pw@example.org/a.pdf", "not a url"]) {
+			const r = await call("add_item", { metadata: meta1, attachments: [{ url: u }] });
+			assert.equal(r.results[0].status, "error", u);
+		}
+		assert.equal(writes().length, 0);
+		assert.ok(!env.calls.some(c => c[0] === "downloadToTemp"));
+	});
+
+	await test("add_item: a linked PDF is downloaded to a temp file, checked, attached as owned, and the temp file removed", async () => {
+		env.state.downloads["https://example.org/files/paper.pdf"] = PDF;
+		const r = await call("add_item", { metadata: meta1, attachments: [{ url: "https://example.org/files/paper.pdf" }] });
+		assert.equal(r.results[0].attachments[0].status, "attached");
+		const att = env.calls.find(c => c[0] === "attachFile")[1];
+		assert.equal(att.owned, true);
+		assert.equal(att.contentType, "application/pdf");
+		const tmp = env.calls.find(c => c[0] === "downloadToTemp");
+		assert.equal(tmp[2].maxBytes, 100 * 1024 * 1024);
+		assert.ok(env.calls.some(c => c[0] === "removeFile"), "temp file is cleaned up");
+	});
+
+	await test("add_item: a link that returns a web page keeps the item but attaches nothing, and says why", async () => {
+		env.state.downloads["https://example.org/login"] = Buffer.from("<html>Sign in</html>");
+		const r = await call("add_item", { metadata: meta1, attachments: [{ url: "https://example.org/login" }], findPDF: false });
+		assert.equal(r.results[0].status, "added");
+		assert.equal(r.results[0].attachments[0].status, "error");
+		assert.match(r.results[0].attachments[0].error, /didn't return a PDF/);
+		assert.ok(!env.calls.some(c => c[0] === "attachFile"));
+		assert.ok(env.calls.some(c => c[0] === "removeFile"));
+	});
+
+	await test("add_item: a failed download keeps the item, and the automatic PDF search still runs", async () => {
+		const r = await call("add_item", { metadata: meta1, attachments: [{ url: "https://example.org/gone.pdf" }] });
+		assert.equal(r.results[0].status, "added");
+		assert.match(r.results[0].attachments[0].error, /Couldn't download/);
+		assert.ok(writes().some(c => c[0] === "findFile"));
+	});
+
+	await test("add_item: attachments in a batch go to their own item; a duplicate attaches nothing", async () => {
+		const r = await call("add_item", { items: [
+			{ metadata: meta1, attachments: [{ path: goodPdf }] },
+			{ identifier: "10.1234/abc.567", title: "Deep learning for teaching", attachments: [{ path: goodPdf }] }
+		], findPDF: false });
+		assert.equal(r.results[0].attachments[0].status, "attached");
+		assert.equal(env.calls.filter(c => c[0] === "attachFile").length, 1);
+		assert.ok(r.results[1].status !== "added");
+		assert.match(r.results[1].attachments, /Not attached/);
 	});
 
 	// ---------------------------------------------------------------- SQL stays read-only

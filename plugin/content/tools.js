@@ -37,6 +37,10 @@
  *   env.saveTranslated({libraryID, item, collectionKeys}) -> [key]
  *   env.doiStatus(doi) -> "registered" | "notRegistered" | "unreachable"
  *   env.findFile({libraryID, key, triedDuringImport}) -> {status, attachmentKey?}
+ *   env.fileHead(path, n) -> {exists, isFile, size, bytes}        first n bytes of a local file (bytes: Uint8Array|null)
+ *   env.downloadToTemp(url, {maxBytes, timeout}) -> {path, size}  throws on failure; caller removes the file
+ *   env.removeFile(path) -> Promise
+ *   env.attachFile({libraryID, parentKey, path, title, contentType}) -> {key, contentType}   copies the file into Zotero
  *   env.appendChangeLog(entry) -> Promise
  */
 var ZMCPTools = (function () {
@@ -182,6 +186,21 @@ var ZMCPTools = (function () {
 	const WRITES_OFF = "Changes to the Zotero library are turned off, so nothing was changed. The user can turn them on in "
 		+ "Zotero: Settings → HC Zotero MCP → \"Allow AI apps to add and edit items in My Library\".";
 	const MAX_NOTE_CHARS = 100000;
+	const MAX_ATTACH_BYTES = 100 * 1024 * 1024;
+	const MAX_ATTACHMENTS_PER_ITEM = 3;
+const ATTACHMENTS_SCHEMA = {
+		type: "array", maxItems: MAX_ATTACHMENTS_PER_ITEM,
+		items: {
+			type: "object",
+			properties: {
+				path: { type: "string", description: "Absolute path of a PDF or EPUB already on this computer (e.g. in Downloads)." },
+				url: { type: "string", description: "Direct public http(s) link to a PDF or EPUB that needs no login." },
+				title: { type: "string", description: "Attachment title (default \"Full Text PDF\")." }
+			},
+			additionalProperties: false
+		},
+		description: "PDF/EPUB files to attach to the new item: each has either `path` or `url`. Max 3, 100 MB each. The file is checked to really be a PDF/EPUB. Skips the automatic PDF search."
+	};
 	const MAX_FIELD_CHARS = 20000;
 	const MAX_TAG_CHARS = 255;
 	const NON_PRINTING = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
@@ -1512,6 +1531,117 @@ var ZMCPTools = (function () {
 			}
 		}
 
+		// ---------------------------------------------------------------- attachments (add_item)
+		// What a file really is, from its first bytes (never from the name the model gives): a PDF has
+		// "%PDF-" in its first 1024 bytes; an EPUB is a zip, so it must also be named .epub.
+		function sniffFileType(bytes, nameHint) {
+			if (!bytes || !bytes.length) return null;
+			const n = Math.min(bytes.length, 1024);
+			let head = "";
+			for (let i = 0; i < n; i++) head += String.fromCharCode(bytes[i]);
+			if (head.indexOf("%PDF-") !== -1) return "application/pdf";
+			if (bytes[0] === 0x50 && bytes[1] === 0x4B && bytes[2] === 3 && bytes[3] === 4 && /\.epub$/i.test(nameHint || "")) {
+				return "application/epub+zip";
+			}
+			return null;
+		}
+
+		const PRIVATE_V4 = /^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|22[4-9]\.|2[3-5]\d\.)/;
+
+		// A link the plugin may download: http(s) to a public-looking host. Refuses this computer, private
+		// networks, bare intranet names and links with embedded logins. (A public name that later resolves
+		// to a private address can't be caught here.)
+		function publicHttpUrl(value) {
+			let u;
+			try { u = new URL(String(value)); }
+			catch (e) { throw new ToolError(`Not a valid link: ${String(value).slice(0, 200)}`); }
+			if (u.protocol !== "http:" && u.protocol !== "https:") throw new ToolError("Attachment links must start with http:// or https://");
+			if (u.username || u.password) throw new ToolError("Attachment links can't contain a username or password");
+			const host = u.hostname.toLowerCase().replace(/\.$/, "");
+			const v6 = host.startsWith("[") ? host.slice(1, -1) : null;
+			const privateHost = v6 !== null
+				? (v6 === "::" || v6 === "::1" || /^f[cd]/.test(v6) || /^fe[89ab]/.test(v6) || v6.startsWith("::ffff:"))
+				: (PRIVATE_V4.test(host) || host === "localhost" || /\.(localhost|local|internal|lan|home|corp|intranet)$/.test(host)
+					|| !host.includes("."));
+			if (privateHost) throw new ToolError("Attachment links must point to a public website, not this computer or a private network. "
+				+ "Save the file to disk and pass its `path` instead.");
+			return u;
+		}
+
+		// Checks every attachment of one item before anything is written, so a bad file adds nothing.
+		async function prepareAttachments(raw) {
+			if (raw == null) return [];
+			if (!Array.isArray(raw)) throw new ToolError("'attachments' must be an array");
+			if (raw.length > MAX_ATTACHMENTS_PER_ITEM) throw new ToolError(`At most ${MAX_ATTACHMENTS_PER_ITEM} attachments per item`);
+			if (raw.length && (typeof env.fileHead !== "function" || typeof env.attachFile !== "function")) {
+				throw new ToolError("Attachments aren't supported here");
+			}
+			const out = [];
+			for (const a of raw) {
+				if (!a || typeof a !== "object" || Array.isArray(a)) throw new ToolError("Each attachment must be an object with a `path` or a `url`");
+				const hasPath = a.path != null && a.path !== "";
+				const hasUrl = a.url != null && a.url !== "";
+				if (hasPath === hasUrl) throw new ToolError("Each attachment needs exactly one of `path` (a file on this computer) or `url`");
+				const title = textArg(a.title, "attachment title", 250);
+				if (hasUrl) {
+					out.push({ source: "url", url: publicHttpUrl(a.url).href, title });
+					continue;
+				}
+				const p = textArg(a.path, "attachment path", 1000);
+				if (!/^([A-Za-z]:[\\/]|\/(?![\\/]))/.test(p)) {
+					throw new ToolError(`Attachment path must be an absolute path on this computer (like C:\\Users\\me\\Downloads\\paper.pdf), not a network share or link: ${p.slice(0, 200)}`);
+				}
+				const info = await env.fileHead(p, 1024);
+				if (!info || !info.exists) throw new ToolError(`File not found: ${p}`);
+				if (!info.isFile) throw new ToolError(`Not a file: ${p}`);
+				if (!info.size) throw new ToolError(`The file is empty: ${p}`);
+				if (info.size > MAX_ATTACH_BYTES) {
+					throw new ToolError(`The file is too large (${Math.round(info.size / 1048576)} MB; the limit is ${MAX_ATTACH_BYTES / 1048576} MB): ${p}`);
+				}
+				const contentType = sniffFileType(info.bytes, p);
+				if (!contentType) throw new ToolError(`Only PDF and EPUB files can be attached, and this one isn't either: ${p}`);
+				out.push({ source: "path", path: p, title, contentType });
+			}
+			return out;
+		}
+
+		const attachmentTitle = (contentType) => contentType === "application/epub+zip" ? "Full Text EPUB" : "Full Text PDF";
+
+		// Runs after the item exists. A failure here never undoes the item; it is reported per file.
+		async function attachAll(specs, libraryID, parentKey) {
+			const results = [];
+			for (const a of specs) {
+				let temp = null;
+				try {
+					let path = a.path;
+					let contentType = a.contentType;
+					if (a.source === "url") {
+						const dl = await env.downloadToTemp(a.url, { maxBytes: MAX_ATTACH_BYTES, timeout: 120000 });
+						temp = dl.path;
+						path = dl.path;
+						const info = await env.fileHead(path, 1024);
+						contentType = sniffFileType(info && info.bytes, new URL(a.url).pathname);
+						if (!contentType) {
+							results.push({ status: "error", source: "url", url: a.url,
+								error: "The link didn't return a PDF or EPUB (it may be a web page or need a login), so nothing was attached." });
+							continue;
+						}
+					}
+					const res = await env.attachFile({ libraryID, parentKey, path, title: a.title || attachmentTitle(contentType), contentType, owned: a.source === "url" });
+					results.push({ status: "attached", key: res.key, contentType: res.contentType || contentType, source: a.source,
+						...(a.source === "url" ? { url: a.url } : { path: a.path }) });
+				}
+				catch (e) {
+					results.push({ status: "error", source: a.source, ...(a.url ? { url: a.url } : { path: a.path }),
+						error: String(e && e.message || e).slice(0, 300) });
+				}
+				finally {
+					if (temp) { try { await env.removeFile(temp); } catch (e) { /* temp file; ignore */ } }
+				}
+			}
+			return results;
+		}
+
 		function textArg(v, name, max, { required = false } = {}) {
 			if (v === undefined || v === null || v === "") {
 				if (required) throw new ToolError(`'${name}' is required`);
@@ -1826,6 +1956,7 @@ var ZMCPTools = (function () {
 			const expectedTitle = textArg(spec.title, "title", 2000)
 				|| (prepared ? Object.entries(prepared.fields).find(([k]) => m.titleIDs.has(m.fieldID.get(k)))?.[1] : null);
 			const note = textArg(spec.note, "note", MAX_NOTE_CHARS);
+			const attachSpecs = await prepareAttachments(spec.attachments);
 
 			// Identifiers: the one given, else any DOI / ISBN in the metadata
 			const ids = [];
@@ -1948,7 +2079,9 @@ var ZMCPTools = (function () {
 				const html = markdownToHtml(note);
 				if (html.trim()) out.noteKey = (await env.createNote({ libraryID, parentKey: saved.key, html })).key;
 			}
-			if (shared.findPDF) {
+			if (attachSpecs.length) out.attachments = await attachAll(attachSpecs, libraryID, saved.key);
+			const gaveFile = (out.attachments || []).some(a => a.status === "attached");
+			if (shared.findPDF && !gaveFile) {
 				try {
 					out.pdf = await env.findFile({ libraryID, key: saved.key, triedDuringImport: source === "lookup" });
 				}
@@ -1972,7 +2105,7 @@ var ZMCPTools = (function () {
 			if (args.items != null) {
 				if (!Array.isArray(args.items) || !args.items.length) throw new ToolError("'items' must be a non-empty array");
 				if (args.items.length > 10) throw new ToolError("At most 10 items per call");
-				if (["identifier", "metadata", "title", "note"].some(k => args[k] != null)) {
+				if (["identifier", "metadata", "title", "note", "attachments"].some(k => args[k] != null)) {
 					throw new ToolError("Give either 'items' or a single item's identifier/metadata/title/note, not both");
 				}
 				specs = args.items;
@@ -1981,7 +2114,7 @@ var ZMCPTools = (function () {
 				if ((args.identifier == null || args.identifier === "") && args.metadata == null) {
 					throw new ToolError("Give an 'identifier' (preferred) or 'metadata', or several items in 'items'");
 				}
-				specs = [{ identifier: args.identifier, title: args.title, metadata: args.metadata, note: args.note }];
+				specs = [{ identifier: args.identifier, title: args.title, metadata: args.metadata, note: args.note, attachments: args.attachments }];
 			}
 			const shared = {
 				collections: await resolveCollections(args.collections, libraryID),
@@ -1992,7 +2125,11 @@ var ZMCPTools = (function () {
 			const results = [];
 			for (const spec of specs) {
 				try {
-					results.push(await addOneItem(spec, shared, libraryID));
+					const r = await addOneItem(spec, shared, libraryID);
+						if (r.status !== "added" && spec && Array.isArray(spec.attachments) && spec.attachments.length) {
+							r.attachments = "Not attached: no item was added.";
+						}
+						results.push(r);
 				}
 				catch (e) {
 					if (!(e instanceof ToolError)) throw e;
@@ -2002,7 +2139,8 @@ var ZMCPTools = (function () {
 			const added = results.filter(r => r.status === "added");
 			const warning = added.length ? await logChange({
 				tool: "add_item",
-				items: added.map(r => ({ key: r.key, source: r.source, identifier: r.identifier || null, noteKey: r.noteKey || null })),
+				items: added.map(r => ({ key: r.key, source: r.source, identifier: r.identifier || null, noteKey: r.noteKey || null,
+					...(r.attachments ? { attachments: r.attachments.map(a => ({ status: a.status, key: a.key || null, ...(a.url ? { url: a.url } : { path: a.path }) })) } : {}) })),
 				collections: shared.collections.map(c => c.key),
 				tags: shared.tags
 			}) : null;
@@ -2277,7 +2415,9 @@ var ZMCPTools = (function () {
 					+ "DOI, url}) and tagged \"" + LLM_DATA_TAG + "\". For an article with no DOI (common for older articles), "
 					+ "give `metadata` only; its Extra field will say \"" + NO_DOI_NOTE + "\". The title check is fuzzy: typos and a "
 					+ "missing subtitle are fine.Search the library first: items already there are not added "
-					+ "again (status alreadyInLibrary) unless allowDuplicate. Zotero then tries to attach a PDF. Up to 10 items per "
+					+ "again (status alreadyInLibrary) unless allowDuplicate. Zotero then tries to attach a PDF. "
+					+ "To attach a PDF or EPUB yourself (when there is no automatic download), pass `attachments`: `{path}` for a file already "
+					+ "on this computer (absolute path) or `{url}` for a direct public link; the file must really be a PDF/EPUB. Up to 10 items per "
 					+ "call via `items`. Only works when the user has allowed changes in Zotero.",
 				inputSchema: {
 					type: "object",
@@ -2286,6 +2426,7 @@ var ZMCPTools = (function () {
 						title: { type: "string", description: "The title you expect; used to check the identifier." },
 						metadata: { type: "object", description: "Fallback item data in Zotero field names, used only when the identifier lookup finds nothing (or there is no identifier)." },
 						note: { type: "string", description: "Optional child note, in Markdown." },
+							attachments: ATTACHMENTS_SCHEMA,
 						items: {
 							type: "array", maxItems: 10,
 							items: {
@@ -2294,7 +2435,8 @@ var ZMCPTools = (function () {
 									identifier: { type: "string" },
 									title: { type: "string" },
 									metadata: { type: "object" },
-									note: { type: "string" }
+									note: { type: "string" },
+										attachments: ATTACHMENTS_SCHEMA
 								},
 								additionalProperties: false
 							},

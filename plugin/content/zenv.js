@@ -231,6 +231,71 @@ var ZMCPZoteroEnv = (function () {
 				return res ? { status: "attached", attachmentKey: res.key, contentType: res.attachmentContentType } : { status: "notFound" };
 			},
 
+			// First bytes of a local file, for checking what it really is before it is attached
+			async fileHead(path, n) {
+				let st;
+				try { st = await IOUtils.stat(path); }
+				catch (e) { return { exists: false, isFile: false, size: 0, bytes: null }; }
+				const isFile = st.type === "regular";
+				if (!isFile || !st.size) return { exists: true, isFile, size: st.size || 0, bytes: null };
+				return { exists: true, isFile, size: st.size, bytes: await IOUtils.read(path, { maxBytes: n }) };
+			},
+
+			// Download a link into Zotero's temp folder (the caller deletes it), giving up past maxBytes
+			async downloadToTemp(url, { maxBytes, timeout }) {
+				const dest = joinPath(Zotero.getTempDirectory().path, "hc-mcp-" + Zotero.Utilities.randomString(10) + ".download");
+				let tooBig = false;
+				let xhr;
+				try {
+					xhr = await Zotero.HTTP.request("GET", url, {
+						responseType: "arraybuffer",
+						timeout,
+						requestObserver: (req) => {
+							req.addEventListener("progress", (e) => {
+								if (e.loaded > maxBytes) { tooBig = true; req.abort(); }
+							});
+						}
+					});
+				}
+				catch (e) {
+					if (tooBig) throw new Error(`The file is larger than ${Math.round(maxBytes / 1048576)} MB`);
+					throw new Error("Couldn't download the link: " + String(e && e.message || e).slice(0, 200));
+				}
+				const data = new Uint8Array(xhr.response);
+				if (data.length > maxBytes) throw new Error(`The file is larger than ${Math.round(maxBytes / 1048576)} MB`);
+				await IOUtils.write(dest, data);
+				return { path: dest, size: data.length };
+			},
+
+			async removeFile(path) {
+				await IOUtils.remove(path, { ignoreAbsent: true });
+			},
+
+			// Copy a file into Zotero's storage as a child attachment of an item (the original stays put).
+			// `owned` marks a temp file we downloaded: it gets its proper extension and is deleted afterwards.
+			async attachFile({ libraryID, parentKey, path, title, contentType, owned }) {
+				const parent = await getItem(libraryID, parentKey);
+				let file = path;
+				const options = { libraryID, parentItemID: parent.id, title, contentType };
+				try {
+					if (owned) {
+						file = path.replace(/\.[^.\\/]*$/, "") + (contentType === "application/epub+zip" ? ".epub" : ".pdf");
+						await IOUtils.move(path, file);
+					}
+					// Name the stored file after the item (like Zotero's own rename), unless it is the user's own file
+					const A = Zotero.Attachments;
+					if ((owned || Zotero.Prefs.get("autoRenameFiles") !== false) && typeof A.getFileBaseNameFromItem === "function") {
+						try { options.fileBaseName = A.getFileBaseNameFromItem(parent); } catch (e) { /* keep the original name */ }
+					}
+					options.file = Zotero.File.pathToFile ? Zotero.File.pathToFile(file) : file;
+					const att = await A.importFromFile(options);
+					return { key: att.key, contentType: att.attachmentContentType };
+				}
+				finally {
+					if (owned) { try { await IOUtils.remove(file, { ignoreAbsent: true }); } catch (e) { /* temp file */ } }
+				}
+			},
+
 			// One JSON line per change, in <Zotero data directory>/hc-zotero-mcp/changes.jsonl
 			async appendChangeLog(entry) {
 				const path = changeLogPath();
