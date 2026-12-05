@@ -1,8 +1,12 @@
 # HC Zotero MCP
 
-A small, fast, **read-only** [MCP](https://modelcontextprotocol.io) server that runs inside Zotero as
-a plugin. It lets AI apps on your computer, such as the Claude Desktop app, search your Zotero library, read your notes and
-annotations, and find your PDFs on disk without changing anything in your library.
+A small, fast [MCP](https://modelcontextprotocol.io) server that runs inside Zotero as a plugin. It
+lets AI apps on your computer, such as the Claude Desktop app, search your Zotero library, read your
+notes and annotations, and find your PDFs on disk.
+
+It is **read-only unless you turn changes on**. With changes on, the AI can also add items (looked up
+by DOI, ISBN, arXiv, PubMed or SSRN ID), add notes and tags, file items into existing collections, and
+edit fields, in My Library only. See [Letting AI apps change your library](#letting-ai-apps-change-your-library).
 
 Once installed, it serves MCP at:
 
@@ -95,7 +99,7 @@ With Zotero open, visit <http://127.0.0.1:37119/health> in your web browser. You
 something like:
 
 ```json
-{"status":"ok","server":"hc-zotero-mcp","version":"1.2.0", ...}
+{"status":"ok","server":"hc-zotero-mcp","version":"1.3.0", ...}
 ```
 
 If the page doesn't load, see [Troubleshooting](#troubleshooting).
@@ -126,10 +130,13 @@ any settings files or install anything else.
 6. Make sure **HC Zotero MCP** is turned on in **Settings → Extensions**.
 7. Start a new chat and try: *"Search my Zotero library for articles about active learning."*
 8. **Claude will ask for permission** the first time it uses each Zotero tool, for example
-   *"Claude wants to use Search Zotero library from HC Zotero MCP"*. Choose **Always allow**.
-   This is safe because every tool in this extension is read-only: it can search and read your
-   library but can't change, add, or delete anything. You may see this prompt once for each of the
-   seven tools, and then not again.
+   *"Claude wants to use Search Zotero library from HC Zotero MCP"*.
+   - For the seven **reading** tools (search, item details, attachments, annotations, collections,
+     tags, library info), choose **Always allow**. They can't change anything.
+   - For the four **changing** tools (*Add an item to Zotero*, *Edit an item's fields*, *Add a note
+     to an item*, *Tag items or add them to collections*), choose **Allow once** each time, so you see
+     every change before it happens. They do nothing at all unless you
+     [turn changes on](#letting-ai-apps-change-your-library) in Zotero.
 
 Zotero must be open when Claude uses your library. If it isn't, Claude will tell you to open
 Zotero; you don't need to restart Claude afterwards.
@@ -189,6 +196,61 @@ Apps that only support stdio can use `npx -y mcp-remote http://127.0.0.1:37119/m
 Use `127.0.0.1` rather than `localhost`. The server listens on IPv4 only, and on macOS and Linux
 `localhost` often goes to the IPv6 address first.
 
+## Letting AI apps change your library
+
+Changes are **off** by default. To turn them on:
+
+1. In Zotero, open **Edit → Settings** (Windows / Linux) or **Zotero → Settings** (macOS).
+2. Choose **HC Zotero MCP** in the list on the left.
+3. Tick **Allow AI apps to add and edit items in My Library**. It takes effect immediately; untick it
+   to turn changes off again.
+
+With changes on, the AI can:
+
+| Tool | What it does |
+|---|---|
+| `add_item` | Adds items. It looks up the DOI, ISBN, arXiv ID, PubMed ID or SSRN ID with Zotero's own translators (the same as Zotero's **Add Item by Identifier** button), then tries to attach an open-access PDF. |
+| `add_note` | Adds a note to an item. |
+| `organize_items` | Adds tags to items and adds items to existing collections. |
+| `update_fields` | Edits an item's fields or authors. |
+
+It **can't**:
+- delete or trash anything;
+- remove tags or take items out of collections;
+- create collections;
+- touch group libraries.
+
+How adding works:
+- **Already in your library?** Nothing is added, and the AI is told which item already has that DOI,
+  ISBN, arXiv ID or PubMed ID.
+- **Wrong identifier?** The AI also passes the title it expects. If the identifier turns out to belong
+  to a different work, nothing is added. The comparison is forgiving, because titles found online are
+  often slightly off: typos, British or American spelling, a missing subtitle, a site name on the end,
+  or "&" for "and" still count as a match. Short titles (three meaningful words or fewer) must agree
+  on every word, since one different word there usually means a different work.
+- **Not found by any lookup service, or no identifier?** The item is created from the details the AI
+  supplies and tagged **Created from LLM data**, so you can find and check those items later.
+  - If the AI's DOI isn't registered at doi.org, it goes in the item's Extra field instead of the DOI
+    field.
+  - A journal article the AI gave no DOI for (common for older articles) gets the line **No DOI
+    provided by LLM** in Extra.
+- **Network problem?** Nothing is added; the AI is told to try again later.
+
+Edits only replace a value that's already filled in if the AI explicitly asks to, and the result shows
+the old and new values.
+
+Every change is recorded, one line each, in `hc-zotero-mcp/changes.jsonl` inside your Zotero data
+folder (**Settings → Advanced → Files and Folders → Show Data Directory**). Edits include the old
+values, so you can put them back by hand.
+
+Changes sync to zotero.org and your other devices like any other edit. Sync isn't a backup: keep a
+backup of your Zotero data folder.
+
+> [!WARNING]
+> The AI reads text written by other people: abstracts, PDFs and shared notes. That text could try
+> to trick it into making changes you didn't ask for. In your AI app, keep the four changing tools on
+> **Allow once** (or the equivalent "ask every time" setting), and read each change before approving it.
+
 ## Troubleshooting
 
 **The health page doesn't load**
@@ -230,7 +292,8 @@ This plugin supports Zotero 7 through 12. Check your version and update Zotero i
 
 ## Tools
 
-All results are compact JSON.
+All results are compact JSON. The four changing tools are described in
+[Letting AI apps change your library](#letting-ai-apps-change-your-library).
 
 | Tool | Purpose |
 |---|---|
@@ -267,11 +330,14 @@ annotations, and Zotero's full-text index:
 
 ## Safety
 
-- **SELECT only.** Every statement is hard-coded and passed through a guard that rejects anything that isn't a single `SELECT`. The guard checks for write keywords, `PRAGMA`, `ATTACH`, and statement separators. User input only ever reaches SQL as bound parameters. The only values inlined into SQL are integer IDs that have been validated.
-- **No new connections.** Queries run on Zotero's own connection (`Zotero.DB`) and never inside a transaction. Zotero opens `zotero.sqlite` with an exclusive lock, so this plugin can't add lock contention or open a competing connection.
-- **No file writes.** The plugin never writes files. It only checks whether attachment files exist and how big they are.
-- **Loopback only.** The socket binds to `127.0.0.1`, so other computers can't reach it. Requests with a non-loopback `Host` header or a foreign `Origin` header are rejected, which protects against DNS rebinding.
-- **Optional bearer token.** See [Configuration](#configuration).
+- **SELECT only.** Every SQL statement is hard-coded and passed through a guard that rejects anything that isn't a single `SELECT`. The guard checks for write keywords, `PRAGMA`, `ATTACH`, and statement separators. User input only ever reaches SQL as bound parameters. The only values inlined into SQL are integer IDs that have been validated.
+- **Changes never use SQL.** When changes are on, they go through Zotero's own object API, the same code Zotero's interface uses, so Zotero's own checks and sync apply as usual. They're off by default, limited to My Library, and only ever add or edit: nothing can be deleted.
+- **No new connections.** Queries run on Zotero's own connection (`Zotero.DB`). Zotero opens `zotero.sqlite` with an exclusive lock, so this plugin can't add lock contention or open a competing connection.
+- **Files.** With changes off, the plugin never writes files. With changes on, it writes its change log, and Zotero saves any PDF it attaches, as it would for its own **Find Full Text**.
+- **Network.** With changes off, the plugin never contacts the internet. Adding an item by identifier uses Zotero's translators, which contact services such as Crossref, DataCite, library catalogues and PubMed, and Zotero's open-access PDF search; the plugin also asks doi.org whether a DOI exists. This is the same as using Zotero's own **Add Item by Identifier**.
+- **Loopback only.** The socket binds to `127.0.0.1`, so other computers can't reach it. Requests with a non-loopback `Host` header are rejected, which protects against DNS rebinding.
+- **Web pages can't call it.** Requests with any non-loopback `Origin` header, including `Origin: null`, are rejected, and the body must be sent as exactly `application/json`, which browsers only allow after a check this server never approves.
+- **Optional bearer token.** See [Configuration](#configuration). The token mainly matters if other people use your computer; a program already running as you could also read Zotero's files directly.
 
 ## Configuration
 
@@ -286,6 +352,7 @@ Search for `hc-zotero-mcp` to find these settings:
 |---|---|---|
 | `extensions.hc-zotero-mcp.port` | `37119` | Port the server listens on. If you change it, update your AI app too (in Claude Desktop: **Settings → Extensions → HC Zotero MCP → Configure**) |
 | `extensions.hc-zotero-mcp.token` | empty | If set, apps must send `Authorization: Bearer <token>`. In Claude Desktop, enter the same token in the extension's settings |
+| `extensions.hc-zotero-mcp.allowWrites` | `false` | Allows changes. Easier to set in **Settings → HC Zotero MCP**; takes effect immediately, no restart needed |
 
 The default port, 37119, doesn't collide with Zotero (23119), Better BibTeX, or other Zotero MCP
 plugins (23120), and it's outside the Windows ephemeral port range (49152–65535).
@@ -316,16 +383,26 @@ Builds into `dist/`:
 node test/run-node.cjs <dir-with-copy-of-zotero.sqlite-and-fulltext.sqlite> [zoteroDataDir]
 ```
 
-Runs every tool against a *copy* of a database (opened read-only via `node:sqlite`).
+Runs every reading tool against a *copy* of a database (opened read-only via `node:sqlite`).
 `node test/eval-recall.cjs <same dir>` runs a recall benchmark for one conceptual query.
+
+```bash
+node test/write-tools.cjs
+```
+
+Tests the four changing tools with no Zotero needed: it builds a small Zotero-shaped database and
+replaces Zotero's write layer with a fake that records each change instead of making it.
 
 ```bash
 node test/smoke-live.cjs
 ```
 
-Runs an end-to-end test against the plugin running in Zotero.
+Runs an end-to-end test against the plugin running in Zotero. It never changes the library. To try
+the changing tools by hand, use a separate Zotero profile with its own data directory, never your real
+library.
 
-Layout: `plugin/content/tools.js` contains the tool logic and has no I/O of its own. `mcp.js` handles
-JSON-RPC and the MCP protocol. `zenv.js` adapts the Zotero API. `http.js` is the async socket server.
+Layout: `plugin/content/tools.js` contains the tool logic and has no I/O of its own: it validates
+every change and then hands it to `zenv.js`. `mcp.js` handles JSON-RPC and the MCP protocol.
+`zenv.js` adapts the Zotero API, including all writes. `preferences.xhtml` is the settings pane. `http.js` is the async socket server.
 `extension/server/index.js` is the Claude Desktop extension: a dependency-free bridge from stdio to
 the plugin's HTTP endpoint.

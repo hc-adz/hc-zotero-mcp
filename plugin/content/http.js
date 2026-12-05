@@ -322,7 +322,9 @@ var ZMCPHttp = (function () {
 			// DNS-rebinding protection: only accept loopback Host / Origin
 			const host = (req.headers.host || "").replace(/:\d+$/, "");
 			if (host && !isLoopbackHost(host)) return { status: 421, body: JSON.stringify({ error: "Invalid Host header" }) };
-			if (req.headers.origin && req.headers.origin !== "null") {
+			// Web pages always send Origin. "null" (sandboxed iframes, file: and data: pages) is refused too:
+			// any website can produce it.
+			if (req.headers.origin !== undefined) {
 				let ok = false;
 				try { ok = isLoopbackHost(new URL(req.headers.origin).hostname); } catch (e) {}
 				if (!ok) return { status: 403, body: JSON.stringify({ error: "Origin not allowed" }) };
@@ -344,8 +346,10 @@ var ZMCPHttp = (function () {
 			}
 
 			if (req.method === "POST") {
-				const ct = req.headers["content-type"] || "";
-				if (ct && !/json/i.test(ct)) return { status: 415, body: JSON.stringify({ error: "Content-Type must be application/json" }) };
+				// Exactly application/json: browsers can only send it after a CORS preflight, which this
+				// server never approves, so a web page can't post tool calls here.
+				const ct = (req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+				if (ct !== "application/json") return { status: 415, body: JSON.stringify({ error: "Content-Type must be application/json" }) };
 				const res = await opts.protocol.handleBody(req.body);
 				return { status: res.status, body: res.body };
 			}

@@ -3,7 +3,10 @@
  *
  * All SQL runs through Zotero.DB (the single connection Zotero itself uses — zotero.sqlite is
  * opened with an exclusive lock, so no second connection is possible). Only SELECTs are issued
- * (enforced again in tools.js), never inside a transaction, so nothing can be written or locked.
+ * (enforced again in tools.js), never inside a transaction.
+ *
+ * Changes (only when the user has turned them on) never use SQL: they go through Zotero's object
+ * API (Zotero.Item, Zotero.Translate), exactly as Zotero's own UI does.
  */
 var ZMCPZoteroEnv = (function () {
 	"use strict";
@@ -20,7 +23,7 @@ var ZMCPZoteroEnv = (function () {
 			.normalize("NFC");
 	}
 
-	function create({ pluginVersion }) {
+	function create({ pluginVersion, prefPrefix }) {
 		const normalize = (Zotero.Utilities.Internal && Zotero.Utilities.Internal.normalizeForSearch)
 			? (s => Zotero.Utilities.Internal.normalizeForSearch(s || "") || "")
 			: fallbackNormalize;
@@ -31,7 +34,221 @@ var ZMCPZoteroEnv = (function () {
 			return f;
 		}
 
+		function joinPath(base, ...parts) {
+			const f = localFile(base);
+			for (const p of parts) {
+				for (const seg of String(p).split(/[\\/]/)) {
+					if (seg && seg !== "." && seg !== "..") f.append(seg);
+				}
+			}
+			return f.path;
+		}
+
+		// ---------------------------------------------------------------- writes
+		// Everything below changes the library, always through Zotero's object API (never SQL), so
+		// Zotero's own validation, notifier, UI and sync all see the change. tools.js decides what
+		// may be written; these functions only carry it out.
+
+		const writesEnabled = () => Zotero.Prefs.get(prefPrefix + "allowWrites", true) === true;
+		const changeLogDir = () => joinPath(Zotero.DataDirectory.dir, "hc-zotero-mcp");
+		const changeLogPath = () => joinPath(changeLogDir(), "changes.jsonl");
+		const FILE_TYPES = () => Zotero.Attachments.FIND_AVAILABLE_FILE_TYPES || ["application/pdf", "application/epub+zip"];
+
+		async function getItem(libraryID, key) {
+			const item = await Zotero.Items.getByLibraryAndKeyAsync(libraryID, key);
+			if (!item) throw new Error(`Item ${key} not found`);
+			await item.loadAllData();
+			return item;
+		}
+
+		function collectionID(libraryID, key) {
+			const c = Zotero.Collections.getByLibraryAndKey(libraryID, key);
+			if (!c || c.deleted) throw new Error(`Collection ${key} not found`);
+			return c.id;
+		}
+
+		function fileAttachment(item) {
+			const types = FILE_TYPES();
+			for (const a of Zotero.Items.get(item.getAttachments())) {
+				if (a && !a.deleted && types.includes(a.attachmentContentType)) return a;
+			}
+			return null;
+		}
+
+		function withTimeout(promise, ms) {
+			let timer;
+			return Promise.race([
+				promise.finally(() => clearTimeout(timer)),
+				new Promise((resolve) => { timer = setTimeout(() => resolve(TIMED_OUT), ms); })
+			]);
+		}
+		const TIMED_OUT = {};
+
+		const writeApi = {
+			writesEnabled,
+			get userLibraryID() {
+				return Zotero.Libraries.userLibraryID;
+			},
+
+			async createNote({ libraryID, parentKey, html }) {
+				const parent = await getItem(libraryID, parentKey);
+				const note = new Zotero.Item("note");
+				note.libraryID = libraryID;
+				note.parentID = parent.id;
+				note.setNote(html);
+				await note.saveTx();
+				return { key: note.key };
+			},
+
+			// All items in one transaction: either every change is saved or none is
+			async organizeItems({ libraryID, ops }) {
+				let results;
+				await Zotero.DB.executeTransaction(async () => {
+					results = [];
+					for (const op of ops) {
+						const item = await getItem(libraryID, op.key);
+						const tagsAdded = [];
+						for (const tag of op.tags || []) {
+							if (!item.hasTag(tag)) {
+								item.addTag(tag, 0);
+								tagsAdded.push(tag);
+							}
+						}
+						const collectionsAdded = [];
+						for (const key of op.collectionKeys || []) {
+							const id = collectionID(libraryID, key);
+							if (!item.inCollection(id)) {
+								item.addToCollection(id);
+								collectionsAdded.push(key);
+							}
+						}
+						if (item.hasChanged()) await item.save();
+						results.push({ key: op.key, tagsAdded, collectionsAdded });
+					}
+				});
+				return results;
+			},
+
+			async createItem({ libraryID, itemType, fields, creators, tags, collectionKeys }) {
+				const item = new Zotero.Item(itemType);
+				item.libraryID = libraryID;
+				for (const [field, value] of Object.entries(fields)) item.setField(field, value);
+				if (creators && creators.length) item.setCreators(creators);
+				for (const tag of tags || []) item.addTag(tag, 0);
+				if (collectionKeys && collectionKeys.length) item.setCollections(collectionKeys.map(k => collectionID(libraryID, k)));
+				await item.saveTx();
+				return { key: item.key };
+			},
+
+			async updateItem({ libraryID, key, fields, creators }) {
+				const item = await getItem(libraryID, key);
+				const changed = {};
+				for (const [field, value] of Object.entries(fields || {})) {
+					const before = item.getField(field);
+					item.setField(field, value);
+					const after = item.getField(field);
+					if (before !== after) changed[field] = { before, after };
+				}
+				let creatorChange = null;
+				if (creators) {
+					const before = item.getCreatorsJSON();
+					item.setCreators(creators);
+					creatorChange = { before, after: item.getCreatorsJSON() };
+				}
+				if (item.hasChanged()) await item.saveTx();
+				return creatorChange ? { changed, creators: creatorChange } : { changed };
+			},
+
+			// Look an identifier up with Zotero's search translators without saving anything, so the
+			// result can be checked first (the same translators as "Add Item by Identifier").
+			async lookupIdentifier(query) {
+				let translate;
+				try {
+					translate = new Zotero.Translate.Search();
+					translate.setIdentifier(query);
+					const translators = await translate.getTranslators();
+					if (!translators || !translators.length) {
+						return { status: "error", error: "No Zotero translator can look up this kind of identifier" };
+					}
+					translate.setTranslator(translators);
+					const items = await translate.translate({ libraryID: false, saveAttachments: false });
+					const list = (Array.isArray(items) && items.length ? items : translate.newItems) || [];
+					return list.length ? { status: "found", items: list } : { status: "notFound" };
+				}
+				catch (e) {
+					const msg = String(e && e.message || e);
+					if (translate && (e === translate.ERROR_NO_RESULTS || msg === translate.ERROR_NO_RESULTS)) return { status: "notFound" };
+					return { status: "error", error: msg.slice(0, 300) };
+				}
+			},
+
+			// Save a looked-up item the way Zotero saves translation results. With attachments on,
+			// Zotero also tries to download an open-access PDF (if its "Automatically attach
+			// associated PDFs" setting is on).
+			async saveTranslated({ libraryID, item, collectionKeys }) {
+				const collections = (collectionKeys || []).map(k => collectionID(libraryID, k));
+				for (const k of ["creators", "tags", "notes", "attachments", "seeAlso"]) {
+					if (!Array.isArray(item[k])) item[k] = [];
+				}
+				const ItemSaver = Zotero.Translate.ItemSaver;
+				const saver = new ItemSaver({
+					libraryID,
+					collections: collections.length ? collections : false,
+					attachmentMode: ItemSaver.ATTACHMENT_MODE_DOWNLOAD
+				});
+				const saved = await saver.saveItems([item], () => {}, () => {});
+				return saved.map(i => i.key);
+			},
+
+			// Does doi.org know this DOI? Distinguishes a wrong DOI from a network problem.
+			async doiStatus(doi) {
+				try {
+					const url = "https://doi.org/api/handles/" + doi.split("/").map(encodeURIComponent).join("/");
+					const xhr = await Zotero.HTTP.request("GET", url, { successCodes: [200, 404], timeout: 15000, responseType: "json" });
+					if (xhr.status === 404) return "notRegistered";
+					const code = xhr.response && xhr.response.responseCode;
+					return code === 1 ? "registered" : "notRegistered";
+				}
+				catch (e) {
+					return "unreachable";
+				}
+			},
+
+			// Try to attach an open-access PDF/EPUB, the same as Zotero's "Find Full Text"
+			async findFile({ libraryID, key, triedDuringImport }) {
+				const item = await getItem(libraryID, key);
+				const existing = fileAttachment(item);
+				if (existing) return { status: "attached", attachmentKey: existing.key, contentType: existing.attachmentContentType };
+				const A = Zotero.Attachments;
+				if (!A.canFindFileForItem(item)) return { status: "notAttempted", reason: "The item has no DOI or URL to search with" };
+				// Zotero already looked while saving the lookup result
+				if (triedDuringImport && Zotero.Prefs.get("downloadAssociatedFiles")) return { status: "notFound" };
+				const find = A.addAvailableFile || A.addAvailablePDF;
+				const res = await withTimeout(find.call(A, item), 90000);
+				if (res === TIMED_OUT) {
+					return { status: "stillSearching", message: "Zotero is still looking; check get_attachments in a minute." };
+				}
+				return res ? { status: "attached", attachmentKey: res.key, contentType: res.attachmentContentType } : { status: "notFound" };
+			},
+
+			// One JSON line per change, in <Zotero data directory>/hc-zotero-mcp/changes.jsonl
+			async appendChangeLog(entry) {
+				const path = changeLogPath();
+				const line = JSON.stringify(entry) + "\n";
+				await IOUtils.makeDirectory(changeLogDir(), { ignoreExisting: true, createAncestors: true });
+				try {
+					await IOUtils.writeUTF8(path, line, { mode: "appendOrCreate" });
+				}
+				catch (e) {
+					// Older IOUtils without "appendOrCreate"
+					if (await IOUtils.exists(path)) await IOUtils.writeUTF8(path, line, { mode: "append" });
+					else await IOUtils.writeUTF8(path, line);
+				}
+			}
+		};
+
 		return {
+			...writeApi,
 			async query(sql, params, cols, opts) {
 				const out = [];
 				const n = cols.length;
@@ -62,15 +279,7 @@ var ZMCPZoteroEnv = (function () {
 				}
 			},
 
-			joinPath(base, ...parts) {
-				const f = localFile(base);
-				for (const p of parts) {
-					for (const seg of String(p).split(/[\\/]/)) {
-						if (seg && seg !== "." && seg !== "..") f.append(seg);
-					}
-				}
-				return f.path;
-			},
+			joinPath,
 
 			fileInfo(path) {
 				try {
@@ -139,7 +348,10 @@ var ZMCPZoteroEnv = (function () {
 					dataDir: Zotero.DataDirectory.dir,
 					storageDir: Zotero.getStorageDirectory().path,
 					linkedAttachmentBaseDir: Zotero.Prefs.get("baseAttachmentPath") || null,
-					fulltextIndex: !!(Zotero.FullText && typeof Zotero.FullText.findItemsWithContent === "function") ? "fts5" : "legacy"
+					fulltextIndex: !!(Zotero.FullText && typeof Zotero.FullText.findItemsWithContent === "function") ? "fts5" : "legacy",
+					changes: writesEnabled()
+						? { allowed: true, library: "My Library only", changeLog: changeLogPath() }
+						: { allowed: false, howToAllow: "Zotero: Settings → HC Zotero MCP" }
 				};
 			}
 		};

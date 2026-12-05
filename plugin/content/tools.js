@@ -9,6 +9,11 @@
  * that were validated with Number.isSafeInteger. Every statement is additionally checked by
  * assertReadOnly() before it reaches the database.
  *
+ * The write tools (add_note, organize_items, add_item, update_fields) never write SQL. They
+ * validate their input here and then call env's write methods, which use Zotero's own object API.
+ * They only run while env.writesEnabled() is true, only touch env.userLibraryID, and log every
+ * change with env.appendChangeLog().
+ *
  * env contract:
  *   env.query(sql, params, cols, {noCache}) -> Promise<Object[]>   rows mapped by `cols` order
  *   env.normalize(str) -> str              case/diacritic folding identical to Zotero's search
@@ -20,6 +25,19 @@
  *   env.fulltextItemIDs(term, libraryID) -> Promise<int[]|null>   attachment IDs (null = n/a)
  *   env.noteMatchSQL(term) -> Promise<{sql, params}|null>          clause over itemNotes.itemID
  *   env.info() -> Object                                          version/path info
+ *
+ * write contract (all optional; only the write tools use them):
+ *   env.writesEnabled() -> bool             the user's "allow changes" setting
+ *   env.userLibraryID                        My Library's ID
+ *   env.createNote({libraryID, parentKey, html}) -> {key}
+ *   env.organizeItems({libraryID, ops:[{key, tags, collectionKeys}]}) -> [{key, tagsAdded, collectionsAdded}]
+ *   env.createItem({libraryID, itemType, fields, creators, tags, collectionKeys}) -> {key}
+ *   env.updateItem({libraryID, key, fields, creators}) -> {changed:{field:{before,after}}, creators?:{before,after}}
+ *   env.lookupIdentifier(query) -> {status:"found", items:[translatorJSON]} | {status:"notFound"} | {status:"error", error}
+ *   env.saveTranslated({libraryID, item, collectionKeys}) -> [key]
+ *   env.doiStatus(doi) -> "registered" | "notRegistered" | "unreachable"
+ *   env.findFile({libraryID, key, triedDuringImport}) -> {status, attachmentKey?}
+ *   env.appendChangeLog(entry) -> Promise
  */
 var ZMCPTools = (function () {
 	"use strict";
@@ -153,6 +171,247 @@ var ZMCPTools = (function () {
 			if (!KEY_RE.test(k)) throw new ToolError(`'${k}' is not a valid Zotero item key (8 characters, e.g. "ABCD2345")`);
 		}
 		return [...new Set(keys)];
+	}
+
+	// ------------------------------------------------------------------ write helpers (pure)
+
+	// Tag added to items built from the model's own metadata (the fallback when no identifier lookup works)
+	const LLM_DATA_TAG = "Created from LLM data";
+	// Extra line on journal articles built from the model's data when it gave no DOI (older articles often have none)
+	const NO_DOI_NOTE = "No DOI provided by LLM";
+	const WRITES_OFF = "Changes to the Zotero library are turned off, so nothing was changed. The user can turn them on in "
+		+ "Zotero: Settings → HC Zotero MCP → \"Allow AI apps to add and edit items in My Library\".";
+	const MAX_NOTE_CHARS = 100000;
+	const MAX_FIELD_CHARS = 20000;
+	const MAX_TAG_CHARS = 255;
+	const NON_PRINTING = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
+
+	function escapeHtml(s) {
+		return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+	}
+
+	// Inline Markdown on one line of raw text. Everything is HTML-escaped first; code spans and links
+	// are swapped for placeholders so emphasis can't reach inside them.
+	function inlineMarkdown(raw) {
+		const held = [];
+		const hold = (html) => `\u0001${held.push(html) - 1}\u0001`;
+		let t = raw.replace(/`([^`\n]+)`/g, (m, code) => hold(`<code>${escapeHtml(code)}</code>`));
+		t = t.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (m, text, url) => hold(`<a href="${escapeHtml(url)}">${escapeHtml(text)}</a>`));
+		t = escapeHtml(t)
+			.replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>")
+			.replace(/__([^_\n]+?)__/g, "<strong>$1</strong>")
+			.replace(/(^|[^*\w])\*([^*\s][^*\n]*?)\*(?![*\w])/g, "$1<em>$2</em>")
+			.replace(/(^|[^_\w])_([^_\s][^_\n]*?)_(?![_\w])/g, "$1<em>$2</em>");
+		return t.replace(/\u0001(\d+)\u0001/g, (m, i) => held[+i]);
+	}
+
+	// A small, safe Markdown subset -> note HTML: headings, paragraphs, bullet/numbered lists, quotes,
+	// code blocks, rules, **bold**, *italic*, `code`, [links](https://...). No raw HTML passes through.
+	function markdownToHtml(md) {
+		const lines = String(md).replace(NON_PRINTING, "").replace(/\r\n?/g, "\n").split("\n");
+		const out = [];
+		let para = [];
+		let list = null;
+		const flushPara = () => {
+			if (para.length) out.push(`<p>${para.map(inlineMarkdown).join("<br>")}</p>`);
+			para = [];
+		};
+		const flushList = () => {
+			if (list) out.push(`<${list.type}>${list.items.map(x => `<li>${inlineMarkdown(x)}</li>`).join("")}</${list.type}>`);
+			list = null;
+		};
+		const flush = () => { flushPara(); flushList(); };
+		let m;
+		for (let i = 0; i < lines.length; i++) {
+			const line = lines[i];
+			if (/^\s*```/.test(line)) {
+				flush();
+				const code = [];
+				for (i++; i < lines.length && !/^\s*```/.test(lines[i]); i++) code.push(lines[i]);
+				out.push(`<pre>${escapeHtml(code.join("\n"))}</pre>`);
+			}
+			else if (!line.trim()) {
+				flush();
+			}
+			else if ((m = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line))) {
+				flush();
+				out.push(`<h${m[1].length}>${inlineMarkdown(m[2])}</h${m[1].length}>`);
+			}
+			else if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) {
+				flush();
+				out.push("<hr>");
+			}
+			else if ((m = /^\s{0,3}>\s?(.*)$/.exec(line))) {
+				flush();
+				const quote = [m[1]];
+				while (i + 1 < lines.length && (m = /^\s{0,3}>\s?(.*)$/.exec(lines[i + 1]))) { quote.push(m[1]); i++; }
+				out.push(`<blockquote><p>${quote.map(inlineMarkdown).join("<br>")}</p></blockquote>`);
+			}
+			else if ((m = /^\s*(?:([-*+])|\d{1,9}[.)])\s+(.*)$/.exec(line))) {
+				flushPara();
+				const type = m[1] ? "ul" : "ol";
+				if (list && list.type !== type) flushList();
+				if (!list) list = { type, items: [] };
+				list.items.push(m[2]);
+			}
+			else if (list && /^\s{2,}\S/.test(line)) {
+				list.items[list.items.length - 1] += " " + line.trim();
+			}
+			else {
+				flushList();
+				para.push(line.trim());
+			}
+		}
+		flush();
+		return out.join("\n");
+	}
+
+	function textToHtml(text) {
+		return String(text).replace(NON_PRINTING, "").replace(/\r\n?/g, "\n").split(/\n\s*\n/)
+			.filter(p => p.trim())
+			.map(p => `<p>${p.trim().split("\n").map(escapeHtml).join("<br>")}</p>`)
+			.join("\n");
+	}
+
+	// ----- identifiers
+	function isbnChars(s) {
+		return String(s).toUpperCase().replace(/[^0-9X]/g, "");
+	}
+	function validISBN10(d) {
+		if (!/^\d{9}[\dX]$/.test(d)) return false;
+		let sum = 0;
+		for (let i = 0; i < 10; i++) sum += (d[i] === "X" ? 10 : +d[i]) * (10 - i);
+		return sum % 11 === 0;
+	}
+	function validISBN13(d) {
+		if (!/^97[89]\d{10}$/.test(d)) return false;
+		let sum = 0;
+		for (let i = 0; i < 13; i++) sum += +d[i] * (i % 2 ? 3 : 1);
+		return sum % 10 === 0;
+	}
+	function toISBN13(d) {
+		if (d.length === 13) return d;
+		const core = "978" + d.slice(0, 9);
+		let sum = 0;
+		for (let i = 0; i < 12; i++) sum += +core[i] * (i % 2 ? 3 : 1);
+		return core + ((10 - (sum % 10)) % 10);
+	}
+	// Every valid ISBN in a field value (Zotero's ISBN field often holds several), as ISBN-13
+	function isbnsIn(value) {
+		const found = String(value || "").toUpperCase().replace(/(\d)-(?=[\dX])/g, "$1").match(/\b(?:97[89]\d{10}|\d{9}[\dX])\b/g) || [];
+		return found.filter(d => (d.length === 13 ? validISBN13(d) : validISBN10(d))).map(toISBN13);
+	}
+
+	function cleanDOI(doi) {
+		let d = doi.replace(/[.,;:'"\]}>]+$/, "");
+		while (d.endsWith(")") && (d.match(/\(/g) || []).length < (d.match(/\)/g) || []).length) d = d.slice(0, -1);
+		return d;
+	}
+
+	/**
+	 * Recognise one identifier in free text: a DOI (or doi.org link), SSRN ID or link, arXiv ID or link,
+	 * PubMed ID (needs a "PMID" prefix or a PubMed link), or ISBN-10/13 (checksum verified).
+	 * Returns { type, value, query } where `query` is what Zotero.Translate.Search.setIdentifier takes.
+	 * SSRN has no lookup of its own, but every SSRN paper has the DOI 10.2139/ssrn.<id>.
+	 */
+	function parseIdentifier(raw) {
+		let s = String(raw ?? "").replace(NON_PRINTING, "").trim();
+		if (!s || s.length > 500) return null;
+		try { s = decodeURIComponent(s); } catch (e) {}
+		let m;
+		if ((m = /\b(10\.\d{4,9}\/[^\s"<>]+)/.exec(s))) {
+			const doi = cleanDOI(m[1]);
+			return { type: "DOI", value: doi, query: { DOI: doi } };
+		}
+		if (/ssrn/i.test(s) && (m = /(?:abstract_?id=|abstract=|ssrn[\s.:#-]*(?:id[\s.:#-]*)?)(\d{5,8})\b/i.exec(s))) {
+			return { type: "SSRN", value: m[1], query: { DOI: `10.2139/ssrn.${m[1]}` } };
+		}
+		if ((m = /arxiv(?:\.org\/(?:abs|pdf)\/|\s*:\s*|\s+)([a-z-]+(?:\.[a-z]{2})?\/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?/i.exec(s))
+			|| (m = /^(\d{4}\.\d{4,5})(?:v\d+)?$/.exec(s))) {
+			return { type: "arXiv", value: m[1], query: { arXiv: m[1] } };
+		}
+		if ((m = /\bpmid\s*:?\s*(\d{1,9})\b/i.exec(s)) || (m = /pubmed\.ncbi\.nlm\.nih\.gov\/(\d{1,9})/i.exec(s))) {
+			return { type: "PMID", value: m[1], query: { PMID: m[1] } };
+		}
+		if (/^(?:isbn(?:-?1[03])?\s*:?\s*)?[\dXx][\dXx\s-]{8,20}$/i.test(s)) {
+			const d = isbnChars(s.replace(/^isbn(?:-?1[03])?/i, ""));
+			if ((d.length === 10 && validISBN10(d)) || (d.length === 13 && validISBN13(d))) {
+				return { type: "ISBN", value: toISBN13(d), query: { ISBN: d } };
+			}
+		}
+		return null;
+	}
+
+	// ----- fuzzy title matching
+	// Do two titles name the same work? Titles a model has seen online are often slightly off: typos,
+	// British/American spelling, a missing or extra subtitle, a site name appended ("... | JSTOR"),
+	// "&" for "and", HTML or odd punctuation. So the titles match when most words of the shorter one
+	// have a close counterpart in the longer one. A different key word in a short title still counts
+	// as a different work ("Teaching with AI" vs "Teaching with VR").
+	const TITLE_MATCH_THRESHOLD = 0.6;
+
+	function titleWords(title, normalize) {
+		const t = String(title || "")
+			.replace(/<[^>]+>/g, " ")
+			.replace(/\s+\|\s+[^|]{1,60}$/, "") // trailing " | Site name"
+			.replace(/&/g, " and ");
+		return [...new Set(normalize(t).split(/[^\p{L}\p{N}]+/u).filter(w => w.length > 1 && !STOPWORDS.has(w)).map(stem))];
+	}
+
+	// Edit distance with swapped neighbours counting as one edit ("feild" -> "field"), giving up
+	// early once it exceeds `max`
+	function withinEdits(a, b, max) {
+		if (Math.abs(a.length - b.length) > max) return false;
+		let prev2 = null;
+		let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+		for (let i = 1; i <= a.length; i++) {
+			const cur = [i];
+			let best = i;
+			for (let j = 1; j <= b.length; j++) {
+				let d = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+				if (prev2 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d = Math.min(d, prev2[j - 2] + 1);
+				cur[j] = d;
+				if (d < best) best = d;
+			}
+			if (best > max) return false;
+			prev2 = prev;
+			prev = cur;
+		}
+		return prev[b.length] <= max;
+	}
+
+	function closeWords(a, b) {
+		if (a === b) return true;
+		const short = Math.min(a.length, b.length);
+		if (short < 4) return false; // short words (AI, VR, 3D, gene) must match exactly
+		if (short >= 5 && (a.startsWith(b) || b.startsWith(a))) return true; // stemming leftovers
+		return withinEdits(a, b, short >= 8 ? 2 : 1);
+	}
+
+	// How many of the shorter title's words have a close counterpart in the other
+	function titleOverlap(expected, actual, normalize) {
+		const a = titleWords(expected, normalize);
+		const b = titleWords(actual, normalize);
+		if (!a.length || !b.length) return { shared: 0, size: 0, empty: !a.length };
+		const [small, large] = a.length <= b.length ? [a, b] : [b, a];
+		let shared = 0;
+		for (const w of small) if (large.some(x => closeWords(w, x))) shared++;
+		return { shared, size: small.length };
+	}
+
+	// Share of the shorter title's words found (closely) in the other: 0..1, or null if either is empty
+	function titleSimilarity(expected, actual, normalize) {
+		const o = titleOverlap(expected, actual, normalize);
+		return o.size ? o.shared / o.size : null;
+	}
+
+	// Short titles (3 meaningful words or fewer) must agree on every word, allowing typos within words:
+	// one different word there usually means a different work ("Gene expression in mice" vs "... maize").
+	// Longer titles may differ in up to 40% of the shorter title's words.
+	function titlesMatch(expected, actual, normalize) {
+		const o = titleOverlap(expected, actual, normalize);
+		if (!o.size) return o.empty;
+		return o.size <= 3 ? o.shared === o.size : o.shared / o.size >= TITLE_MATCH_THRESHOLD;
 	}
 
 	// ======================================================================================
@@ -1232,8 +1491,580 @@ var ZMCPTools = (function () {
 			};
 		}
 
+		// ====================================================================================== writes
+		//
+		// Every change goes through env's write methods, which use Zotero's own object API (never SQL).
+		// Changes are only allowed in My Library, only while the user has turned them on in Zotero, and
+		// every change is appended to a change log.
+
+		function requireWrites() {
+			if (!env.writesEnabled || !env.writesEnabled()) throw new ToolError(WRITES_OFF);
+			return env.userLibraryID ?? 1;
+		}
+
+		async function logChange(entry) {
+			try {
+				await env.appendChangeLog({ time: new Date().toISOString(), ...entry });
+				return null;
+			}
+			catch (e) {
+				return `The change was made, but it couldn't be written to the change log: ${e && e.message || e}`;
+			}
+		}
+
+		function textArg(v, name, max, { required = false } = {}) {
+			if (v === undefined || v === null || v === "") {
+				if (required) throw new ToolError(`'${name}' is required`);
+				return null;
+			}
+			if (typeof v === "number") v = String(v);
+			if (typeof v !== "string") throw new ToolError(`'${name}' must be a string`);
+			const s = v.replace(NON_PRINTING, "");
+			if (s.length > max) throw new ToolError(`'${name}' is too long (${s.length} characters; the limit is ${max})`);
+			return s;
+		}
+
+		// Items that may be changed: in My Library and not in the trash. Returns key -> row, plus
+		// per-key problems.
+		async function writableItems(keys, libraryID) {
+			const m = await meta();
+			const rows = await resolveKeys(keys, libraryID);
+			const byKey = new Map();
+			const problems = new Map();
+			for (const key of keys) {
+				const r = rows.find(x => x.key === key);
+				if (!r) problems.set(key, "Item not found in My Library (changes are only allowed there)");
+				else if (r.trashed) problems.set(key, "Item is in the trash");
+				else byKey.set(key, { ...r, type: m.typeName.get(r.itemTypeID) });
+			}
+			return { byKey, problems };
+		}
+
+		const NOT_REGULAR = new Set(["note", "attachment", "annotation"]);
+
+		async function oneRegularItem(key, libraryID) {
+			const { byKey, problems } = await writableItems([key], libraryID);
+			if (problems.has(key)) throw new ToolError(`${key}: ${problems.get(key)}`);
+			const r = byKey.get(key);
+			if (NOT_REGULAR.has(r.type)) throw new ToolError(`${key} is a ${r.type}, not a regular item`);
+			return r;
+		}
+
+		// Valid fields, base-field mappings and creator types for an item type (cached)
+		const typeInfoCache = new Map();
+		async function typeInfo(itemTypeID) {
+			if (typeInfoCache.has(itemTypeID)) return typeInfoCache.get(itemTypeID);
+			const fields = await q("SELECT fieldID FROM itemTypeFieldsCombined WHERE itemTypeID=?", [itemTypeID], ["fieldID"]);
+			const base = await q("SELECT baseFieldID, fieldID FROM baseFieldMappingsCombined WHERE itemTypeID=?", [itemTypeID], ["baseFieldID", "fieldID"]);
+			const creators = await q("SELECT creatorTypeID, primaryField FROM itemTypeCreatorTypes WHERE itemTypeID=?", [itemTypeID], ["creatorTypeID", "primaryField"]);
+			const info = {
+				fields: new Set(fields.map(r => r.fieldID)),
+				base: new Map(base.map(r => [r.baseFieldID, r.fieldID])),
+				creatorTypes: new Set(creators.map(r => r.creatorTypeID)),
+				primaryCreatorType: (creators.find(r => r.primaryField) || creators[0] || {}).creatorTypeID
+			};
+			typeInfoCache.set(itemTypeID, info);
+			return info;
+		}
+
+		// Field name as given -> the item type's own field name (e.g. publicationTitle -> bookTitle for a
+		// book section), or null if the type has no such field
+		function fieldForType(m, info, name) {
+			const id = m.fieldID.get(name);
+			if (id === undefined) return { unknown: true };
+			if (info.fields.has(id)) return { name };
+			if (info.base.has(id)) return { name: m.fieldName.get(info.base.get(id)) };
+			return { name: null };
+		}
+
+		function validFieldNames(m, info) {
+			return [...info.fields].map(id => m.fieldName.get(id)).filter(Boolean).sort().join(", ");
+		}
+
+		async function prepareCreators(list, itemTypeID) {
+			if (list === undefined || list === null) return null;
+			if (!Array.isArray(list)) throw new ToolError("'creators' must be an array");
+			if (list.length > 100) throw new ToolError("At most 100 creators");
+			const m = await meta();
+			const info = await typeInfo(itemTypeID);
+			const byName = new Map([...m.creatorType].map(([id, name]) => [name, id]));
+			return list.map((c, i) => {
+				if (!c || typeof c !== "object") throw new ToolError(`creators[${i}] must be an object`);
+				const type = c.creatorType || m.creatorType.get(info.primaryCreatorType) || "author";
+				const typeID = byName.get(type);
+				if (typeID === undefined || !info.creatorTypes.has(typeID)) {
+					throw new ToolError(`creators[${i}]: '${type}' is not a valid creator type for a ${m.typeName.get(itemTypeID)}. Valid: `
+						+ [...info.creatorTypes].map(id => m.creatorType.get(id)).join(", "));
+				}
+				const name = textArg(c.name, `creators[${i}].name`, 255);
+				const last = textArg(c.lastName, `creators[${i}].lastName`, 255);
+				const first = textArg(c.firstName, `creators[${i}].firstName`, 255);
+				if (name && name.trim()) return { name: name.trim(), creatorType: type };
+				if (!last || !last.trim()) throw new ToolError(`creators[${i}] needs lastName (and firstName), or name for an organisation`);
+				return { firstName: (first || "").trim(), lastName: last.trim(), creatorType: type };
+			});
+		}
+
+		// Model-supplied metadata -> { itemType, fields, creators }, checked against Zotero's schema
+		async function prepareMetadata(md) {
+			if (!md || typeof md !== "object" || Array.isArray(md)) throw new ToolError("'metadata' must be an object of Zotero fields");
+			const m = await meta();
+			const itemType = md.itemType || "journalArticle";
+			const itemTypeID = m.typeID.get(itemType);
+			if (itemTypeID === undefined || NOT_REGULAR.has(itemType)) {
+				throw new ToolError(`Unknown item type '${itemType}'. Valid types: ${[...m.typeID.keys()].filter(t => !NOT_REGULAR.has(t)).sort().join(", ")}`);
+			}
+			const info = await typeInfo(itemTypeID);
+			const fields = {};
+			const bad = [];
+			for (const [k, v] of Object.entries(md)) {
+				if (k === "itemType" || k === "creators") continue;
+				const value = textArg(v, `metadata.${k}`, MAX_FIELD_CHARS);
+				if (value === null || !value.trim()) continue;
+				const f = fieldForType(m, info, k);
+				if (!f.name) bad.push(k);
+				else fields[f.name] = value.trim();
+			}
+			if (bad.length) {
+				throw new ToolError(`Not valid for a ${itemType}: ${bad.join(", ")}. Nothing was added. Valid fields: ${validFieldNames(m, info)}`);
+			}
+			if (![...Object.keys(fields)].some(k => m.titleIDs.has(m.fieldID.get(k)))) {
+				throw new ToolError("'metadata' needs a title");
+			}
+			return { itemType, itemTypeID, fields, creators: await prepareCreators(md.creators, itemTypeID) || [] };
+		}
+
+		// ---------------------------------------------------------------- duplicates
+		async function itemByFieldMatch(libraryID, clauses) {
+			const m = await meta();
+			const where = [];
+			const params = [libraryID];
+			for (const [field, op, value] of clauses) {
+				const [fid] = m.ids(field);
+				if (fid === undefined) continue;
+				where.push(op === "=" ? "(D.fieldID=? AND LOWER(V.value)=?)" : "(D.fieldID=? AND LOWER(V.value) LIKE ? ESCAPE '\\')");
+				params.push(fid, op === "=" ? value.toLowerCase() : "%" + escapeLike(value.toLowerCase()) + "%");
+			}
+			if (!where.length) return null;
+			const rows = await q(
+				"SELECT I.itemID FROM items I JOIN itemData D ON D.itemID=I.itemID JOIN itemDataValues V ON V.valueID=D.valueID "
+				+ "WHERE I.libraryID=? AND I.itemID NOT IN (SELECT itemID FROM deletedItems) AND (" + where.join(" OR ") + ") LIMIT 1",
+				params, ["itemID"], { noCache: true }
+			);
+			return rows.length ? rows[0].itemID : null;
+		}
+
+		async function itemByISBN(libraryID, isbn13) {
+			const m = await meta();
+			const [fid] = m.ids("ISBN");
+			if (fid === undefined) return null;
+			const rows = await q(
+				"SELECT I.itemID, V.value FROM items I JOIN itemData D ON D.itemID=I.itemID JOIN itemDataValues V ON V.valueID=D.valueID "
+				+ "WHERE I.libraryID=? AND D.fieldID=? AND I.itemID NOT IN (SELECT itemID FROM deletedItems)",
+				[libraryID, fid], ["itemID", "value"], { noCache: true }
+			);
+			const hit = rows.find(r => isbnsIn(r.value).includes(isbn13));
+			return hit ? hit.itemID : null;
+		}
+
+		// An item already in the library with this identifier, as a short summary, or null
+		async function existingItem(libraryID, { DOI, ISBN, arXiv, PMID }) {
+			let id = null;
+			if (DOI) id = await itemByFieldMatch(libraryID, [["DOI", "=", DOI], ["extra", "like", `doi: ${DOI}`]]);
+			if (!id && arXiv) {
+				id = await itemByFieldMatch(libraryID, [["DOI", "=", `10.48550/arxiv.${arXiv}`], ["extra", "like", `arxiv: ${arXiv}`],
+					["url", "like", `arxiv.org/abs/${arXiv}`]]);
+			}
+			if (!id && PMID) id = await itemByFieldMatch(libraryID, [["extra", "like", `pmid: ${PMID}`]]);
+			if (!id && ISBN) {
+				const isbn = isbnsIn(ISBN)[0];
+				if (isbn) id = await itemByISBN(libraryID, isbn);
+			}
+			if (!id) return null;
+			const [s] = await summaries([id], {});
+			return s || null;
+		}
+
+		// ---------------------------------------------------------------- add_note
+		async function addNote(args) {
+			const libraryID = requireWrites();
+			const [key] = keysArg(args.key, 1);
+			const text = textArg(args.text, "text", MAX_NOTE_CHARS, { required: true });
+			const format = args.format || "markdown";
+			if (format !== "markdown" && format !== "text") throw new ToolError("'format' must be 'markdown' or 'text'");
+			await oneRegularItem(key, libraryID);
+			const html = format === "text" ? textToHtml(text) : markdownToHtml(text);
+			if (!html.trim()) throw new ToolError("The note is empty");
+			const res = await env.createNote({ libraryID, parentKey: key, html });
+			const warning = await logChange({ tool: "add_note", parentKey: key, noteKey: res.key });
+			return { added: true, noteKey: res.key, parentKey: key, ...(warning ? { warning } : {}) };
+		}
+
+		// ---------------------------------------------------------------- organize_items
+		function tagsArg(v, name) {
+			const tags = [];
+			for (const t of strArray(v, name)) {
+				const s = t.replace(NON_PRINTING, "").replace(/\s+/g, " ").trim();
+				if (!s) continue;
+				if (s.length > MAX_TAG_CHARS) throw new ToolError(`Tag is too long (limit ${MAX_TAG_CHARS} characters): ${s.slice(0, 40)}…`);
+				if (!tags.includes(s)) tags.push(s);
+			}
+			if (tags.length > 20) throw new ToolError(`At most 20 tags per call`);
+			return tags;
+		}
+
+		// Reuse the library's existing spelling when a tag differs only in case ("Machine learning" vs
+		// "machine learning"), so the model doesn't create near-duplicate tags. Returns tags to use.
+		async function settleTags(libraryID, tags) {
+			if (!tags.length) return { tags, newTags: [], respelled: [] };
+			const rows = await q(
+				"SELECT DISTINCT T.name FROM tags T JOIN itemTags IT ON IT.tagID=T.tagID JOIN items I ON I.itemID=IT.itemID "
+				+ `WHERE I.libraryID=? AND T.name COLLATE NOCASE IN (${tags.map(() => "?").join(",")})`,
+				[libraryID, ...tags], ["name"], { noCache: true }
+			);
+			const existing = rows.map(r => r.name);
+			const out = [];
+			const newTags = [];
+			const respelled = [];
+			for (const t of tags) {
+				if (existing.includes(t)) out.push(t);
+				else {
+					const same = existing.find(e => e.toLowerCase() === t.toLowerCase());
+					if (same) { out.push(same); respelled.push({ given: t, used: same }); }
+					else { out.push(t); newTags.push(t); }
+				}
+			}
+			return { tags: [...new Set(out)], newTags, respelled };
+		}
+
+		async function resolveCollections(values, libraryID) {
+			const list = strArray(values, "addToCollections").map(s => s.trim()).filter(Boolean);
+			if (list.length > 10) throw new ToolError("At most 10 collections per call");
+			const out = [];
+			for (const v of list) {
+				const { root } = await collectionScope(v, libraryID, false);
+				if (!out.some(c => c.key === root.key)) out.push({ key: root.key, path: root._path });
+			}
+			return out;
+		}
+
+		async function childItemIDs(ids) {
+			if (!ids.length) return new Set();
+			const list = idList(ids);
+			const rows = await q(
+				`SELECT itemID FROM itemNotes WHERE parentItemID IS NOT NULL AND itemID IN (${list}) `
+				+ `UNION SELECT itemID FROM itemAttachments WHERE parentItemID IS NOT NULL AND itemID IN (${list})`,
+				[], ["itemID"], { noCache: true }
+			);
+			return new Set(rows.map(r => r.itemID));
+		}
+
+		async function organizeItems(args) {
+			const libraryID = requireWrites();
+			const keys = keysArg(args.keys ?? args.key, 50);
+			const settled = await settleTags(libraryID, tagsArg(args.addTags, "addTags"));
+			const collections = await resolveCollections(args.addToCollections, libraryID);
+			if (!settled.tags.length && !collections.length) throw new ToolError("Give addTags and/or addToCollections");
+
+			const { byKey, problems } = await writableItems(keys, libraryID);
+			const children = await childItemIDs([...byKey.values()].map(r => r.itemID));
+			const ops = [];
+			for (const [key, r] of byKey) {
+				if (r.type === "annotation") { problems.set(key, "Annotations can't be tagged or filed here"); continue; }
+				const isChild = children.has(r.itemID);
+				if (isChild && !settled.tags.length) { problems.set(key, "Child notes and attachments can't be added to collections"); continue; }
+				ops.push({ key, tags: settled.tags, collectionKeys: isChild ? [] : collections.map(c => c.key), isChild });
+			}
+			const results = ops.length ? await env.organizeItems({ libraryID, ops }) : [];
+			const byResult = new Map(results.map(r => [r.key, r]));
+			const items = keys.map((key) => {
+				if (problems.has(key)) return { key, error: problems.get(key) };
+				const r = byResult.get(key) || { tagsAdded: [], collectionsAdded: [] };
+				const op = ops.find(o => o.key === key);
+				const o = { key, tagsAdded: r.tagsAdded, collectionsAdded: r.collectionsAdded };
+				if (op.isChild && collections.length) o.note = "Child item: tags added, but it can't be added to collections";
+				return o;
+			});
+			const changed = items.filter(i => (i.tagsAdded && i.tagsAdded.length) || (i.collectionsAdded && i.collectionsAdded.length));
+			const warning = changed.length ? await logChange({ tool: "organize_items", items: changed.map(({ key, tagsAdded, collectionsAdded }) => ({ key, tagsAdded, collectionsAdded })) }) : null;
+			const out = { items, collections };
+			if (settled.newTags.length) out.newTags = settled.newTags;
+			if (settled.respelled.length) out.usedExistingSpelling = settled.respelled;
+			if (warning) out.warning = warning;
+			return out;
+		}
+
+		// ---------------------------------------------------------------- add_item
+		function identifierFields(json) {
+			const out = {};
+			if (json.DOI) { const id = parseIdentifier(json.DOI); if (id && id.type === "DOI") out.DOI = id.value; }
+			if (json.ISBN) out.ISBN = json.ISBN;
+			return out;
+		}
+
+		function describeTranslated(json) {
+			const creators = (json.creators || []).slice(0, 3).map(c => c.lastName || c.name).filter(Boolean);
+			const o = { itemType: json.itemType, title: json.title || null };
+			if (creators.length) o.creators = creators.join(", ") + ((json.creators || []).length > 3 ? " et al." : "");
+			if (json.date) o.date = json.date;
+			if (json.publicationTitle) o.publication = json.publicationTitle;
+			if (json.DOI) o.doi = json.DOI;
+			return o;
+		}
+
+		function dupQuery(id) {
+			if (id.type === "DOI" || id.type === "SSRN") return { DOI: id.query.DOI };
+			if (id.type === "arXiv") return { arXiv: id.value };
+			if (id.type === "PMID") return { PMID: id.value };
+			return { ISBN: id.value };
+		}
+
+		async function addOneItem(spec, shared, libraryID) {
+			if (!spec || typeof spec !== "object" || Array.isArray(spec)) throw new ToolError("Each entry of 'items' must be an object");
+			const m = await meta();
+			const prepared = spec.metadata != null ? await prepareMetadata(spec.metadata) : null;
+			const expectedTitle = textArg(spec.title, "title", 2000)
+				|| (prepared ? Object.entries(prepared.fields).find(([k]) => m.titleIDs.has(m.fieldID.get(k)))?.[1] : null);
+			const note = textArg(spec.note, "note", MAX_NOTE_CHARS);
+
+			// Identifiers: the one given, else any DOI / ISBN in the metadata
+			const ids = [];
+			if (spec.identifier != null && spec.identifier !== "") {
+				const id = parseIdentifier(spec.identifier);
+				if (!id) {
+					return { status: "error", identifier: String(spec.identifier), error: "Not a recognisable DOI, ISBN, arXiv ID, PMID or SSRN ID. Nothing was added." };
+				}
+				ids.push(id);
+			}
+			else if (prepared) {
+				for (const f of ["DOI", "ISBN"]) {
+					const id = prepared.fields[f] && parseIdentifier(prepared.fields[f]);
+					if (id) ids.push(id);
+				}
+			}
+			if (!ids.length && !prepared) throw new ToolError("Each item needs an 'identifier' or 'metadata'");
+
+			const label = (id) => `${id.type} ${id.value}`;
+			if (!shared.allowDuplicate) {
+				for (const id of ids) {
+					const dup = await existingItem(libraryID, dupQuery(id));
+					if (dup) return { status: "alreadyInLibrary", identifier: label(id), item: dup };
+				}
+			}
+
+			// 1. Look each identifier up with Zotero's translators
+			let saved = null;
+			let source = null;
+			const misses = [];
+			for (const id of ids) {
+				const res = await env.lookupIdentifier(id.query);
+				if (res.status === "found") {
+					const json = res.items[0];
+					if (expectedTitle && !titlesMatch(expectedTitle, json.title, env.normalize)) {
+						return {
+							status: "titleMismatch",
+							identifier: label(id),
+							expectedTitle,
+							identifierResolvesTo: describeTranslated(json),
+							titleSimilarity: Math.round((titleSimilarity(expectedTitle, json.title, env.normalize) || 0) * 100) / 100,
+							message: "Nothing was added: this identifier belongs to a different work than the title you gave. Check the identifier, "
+								+ "or call again with the correct one, or with no identifier and full metadata."
+						};
+					}
+					if (!shared.allowDuplicate) {
+						const dup = await existingItem(libraryID, identifierFields(json));
+						if (dup) return { status: "alreadyInLibrary", identifier: label(id), item: dup };
+					}
+					const keys = await env.saveTranslated({ libraryID, item: json, collectionKeys: shared.collections.map(c => c.key) });
+					saved = { key: keys[0], identifier: label(id) };
+					source = "lookup";
+					break;
+				}
+				if (res.status === "error") {
+					return { status: "lookupFailed", identifier: label(id), error: res.error,
+						message: "Nothing was added: the lookup failed for a reason other than 'not found' (for example, no network). Try again later." };
+				}
+				// Not found: is the network up, and for a DOI, is it registered at all?
+				const doiState = await env.doiStatus(id.query.DOI || "10.1000/1");
+				if (doiState === "unreachable") {
+					return { status: "lookupFailed", identifier: label(id),
+						message: "Nothing was added: the lookup services couldn't be reached. Check the network and try again." };
+				}
+				misses.push({ id, doiRegistered: id.query.DOI ? doiState === "registered" : undefined });
+			}
+
+			// 2. Fall back to the model's own metadata
+			if (!saved) {
+				if (!prepared) {
+					return {
+						status: "notFound",
+						identifier: misses.map(x => label(x.id)).join(", "),
+						...(misses.some(x => x.doiRegistered === false) ? { doiRegistered: false } : {}),
+						message: "No lookup service knows this identifier, so nothing was added. To add the item anyway, call again with "
+							+ "`metadata` (it will be tagged \"" + LLM_DATA_TAG + "\")."
+					};
+				}
+				const fields = { ...prepared.fields };
+				const extra = [];
+				for (const x of misses) {
+					// Keep a DOI only if doi.org knows it; otherwise it may be wrong, so record it in Extra instead
+					if (x.id.query.DOI && !x.doiRegistered) {
+						if (fields.DOI && parseIdentifier(fields.DOI)?.value === x.id.query.DOI) delete fields.DOI;
+						extra.push(`DOI from LLM data, not found at doi.org: ${x.id.query.DOI}`);
+					}
+					else if (x.id.query.DOI && !fields.DOI && (await typeInfo(prepared.itemTypeID)).fields.has(m.fieldID.get("DOI"))) {
+						fields.DOI = x.id.query.DOI;
+					}
+				}
+				// A journal article with no DOI from the model at all (common for older articles): say so in Extra
+				const modelGaveDOI = !!prepared.fields.DOI || misses.some(x => x.id.query.DOI)
+					|| /^\s*doi\s*:/im.test(prepared.fields.extra || "");
+				if (prepared.itemType === "journalArticle" && !modelGaveDOI) extra.push(NO_DOI_NOTE);
+				if (extra.length) fields.extra = [fields.extra, ...extra].filter(Boolean).join("\n");
+				const res = await env.createItem({
+					libraryID,
+					itemType: prepared.itemType,
+					fields,
+					creators: prepared.creators,
+					tags: [LLM_DATA_TAG],
+					collectionKeys: shared.collections.map(c => c.key)
+				});
+				saved = { key: res.key, extraNotes: extra };
+				source = "llmData";
+			}
+
+			const out = { status: "added", key: saved.key, source };
+			if (saved.identifier) out.identifier = saved.identifier;
+			if (source === "llmData") {
+				out.tagged = LLM_DATA_TAG;
+				if (misses.length) out.lookupMisses = misses.map(x => label(x.id));
+				if (saved.extraNotes.length) out.extraNotes = saved.extraNotes;
+			}
+			if (shared.tags.length) {
+				const [r] = await env.organizeItems({ libraryID, ops: [{ key: saved.key, tags: shared.tags, collectionKeys: [] }] });
+				out.tagsAdded = r ? r.tagsAdded : [];
+			}
+			if (note) {
+				const html = markdownToHtml(note);
+				if (html.trim()) out.noteKey = (await env.createNote({ libraryID, parentKey: saved.key, html })).key;
+			}
+			if (shared.findPDF) {
+				try {
+					out.pdf = await env.findFile({ libraryID, key: saved.key, triedDuringImport: source === "lookup" });
+				}
+				catch (e) {
+					out.pdf = { status: "error", error: String(e && e.message || e) };
+				}
+			}
+			const [summary] = await summaries([await itemIDForKey(libraryID, saved.key)].filter(Boolean), {});
+			if (summary) out.item = summary;
+			return out;
+		}
+
+		async function itemIDForKey(libraryID, key) {
+			const rows = await resolveKeys([key], libraryID);
+			return rows.length ? rows[0].itemID : null;
+		}
+
+		async function addItem(args) {
+			const libraryID = requireWrites();
+			let specs;
+			if (args.items != null) {
+				if (!Array.isArray(args.items) || !args.items.length) throw new ToolError("'items' must be a non-empty array");
+				if (args.items.length > 10) throw new ToolError("At most 10 items per call");
+				if (["identifier", "metadata", "title", "note"].some(k => args[k] != null)) {
+					throw new ToolError("Give either 'items' or a single item's identifier/metadata/title/note, not both");
+				}
+				specs = args.items;
+			}
+			else {
+				if ((args.identifier == null || args.identifier === "") && args.metadata == null) {
+					throw new ToolError("Give an 'identifier' (preferred) or 'metadata', or several items in 'items'");
+				}
+				specs = [{ identifier: args.identifier, title: args.title, metadata: args.metadata, note: args.note }];
+			}
+			const shared = {
+				collections: await resolveCollections(args.collections, libraryID),
+				tags: (await settleTags(libraryID, tagsArg(args.tags, "tags"))).tags,
+				allowDuplicate: args.allowDuplicate === true,
+				findPDF: args.findPDF !== false
+			};
+			const results = [];
+			for (const spec of specs) {
+				try {
+					results.push(await addOneItem(spec, shared, libraryID));
+				}
+				catch (e) {
+					if (!(e instanceof ToolError)) throw e;
+					results.push({ status: "error", error: e.message });
+				}
+			}
+			const added = results.filter(r => r.status === "added");
+			const warning = added.length ? await logChange({
+				tool: "add_item",
+				items: added.map(r => ({ key: r.key, source: r.source, identifier: r.identifier || null, noteKey: r.noteKey || null })),
+				collections: shared.collections.map(c => c.key),
+				tags: shared.tags
+			}) : null;
+			const out = { added: added.length, results };
+			if (warning) out.warning = warning;
+			return out;
+		}
+
+		// ---------------------------------------------------------------- update_fields
+		async function updateFields(args) {
+			const libraryID = requireWrites();
+			const m = await meta();
+			const [key] = keysArg(args.key, 1);
+			const r = await oneRegularItem(key, libraryID);
+			const info = await typeInfo(r.itemTypeID);
+			const overwrite = args.overwrite === true;
+			const given = args.fields == null ? {} : args.fields;
+			if (typeof given !== "object" || Array.isArray(given)) throw new ToolError("'fields' must be an object of field names and values");
+			const creators = await prepareCreators(args.creators, r.itemTypeID);
+			if (!Object.keys(given).length && !creators) throw new ToolError("Give 'fields' and/or 'creators'");
+			if (Object.keys(given).length > 40) throw new ToolError("At most 40 fields per call");
+
+			const current = new Map((await q(
+				"SELECT D.fieldID, V.value FROM itemData D JOIN itemDataValues V ON V.valueID=D.valueID WHERE D.itemID=?",
+				[r.itemID], ["fieldID", "value"], { noCache: true }
+			)).map(x => [m.fieldName.get(x.fieldID), x.value]));
+			const shown = (name, v) => (v != null && m.dateIDs.has(m.fieldID.get(name)) ? parseMultipartDate(v).str : v);
+
+			const changes = {};
+			const unchanged = [];
+			const conflicts = [];
+			const bad = [];
+			for (const [k, v] of Object.entries(given)) {
+				const value = v === null ? "" : textArg(v, `fields.${k}`, MAX_FIELD_CHARS) ?? "";
+				const f = fieldForType(m, info, k);
+				if (!f.name) { bad.push(k); continue; }
+				const cur = shown(f.name, current.get(f.name)) ?? "";
+				if (cur === value.trim()) { unchanged.push(f.name); continue; }
+				if (cur !== "" && !overwrite) conflicts.push(`${f.name} (now: ${JSON.stringify(truncate(cur, 120))})`);
+				changes[f.name] = value.trim();
+			}
+			if (bad.length) throw new ToolError(`Not valid for a ${r.type}: ${bad.join(", ")}. Nothing was changed. Valid fields: ${validFieldNames(m, info)}`);
+			if (creators) {
+				const [{ n }] = await q("SELECT COUNT(*) AS n FROM itemCreators WHERE itemID=?", [r.itemID], ["n"], { noCache: true });
+				if (n && !overwrite) conflicts.push(`creators (now: ${n})`);
+			}
+			if (conflicts.length) {
+				throw new ToolError(`These already have values: ${conflicts.join("; ")}. Nothing was changed. To replace them, call again with overwrite: true.`);
+			}
+			if (!Object.keys(changes).length && !creators) return { key, changed: {}, unchanged };
+
+			const res = await env.updateItem({ libraryID, key, fields: changes, creators });
+			const warning = await logChange({ tool: "update_fields", key, changed: res.changed, ...(res.creators ? { creators: res.creators } : {}) });
+			const out = { key, changed: res.changed };
+			if (res.creators) out.creators = { before: res.creators.before.length, after: res.creators.after.length };
+			if (unchanged.length) out.unchanged = unchanged;
+			if (warning) out.warning = warning;
+			return out;
+		}
+
 		// ======================================================================================
-		const RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+		const RO ={ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 		const keysSchema = {
 			oneOf: [
 				{ type: "string", description: "8-character Zotero item key" },
@@ -1392,6 +2223,126 @@ var ZMCPTools = (function () {
 				inputSchema: { type: "object", properties: {}, additionalProperties: false },
 				annotations: RO,
 				handler: libraryInfo
+			},
+
+			// ------------------------------------------------------------------ writes
+			{
+				name: "add_note",
+				title: "Add a note to an item",
+				description: "Adds a child note to one regular item in My Library. Write `text` in Markdown (headings, lists, "
+					+ "**bold**, *italic*, `code`, [links](https://...)) or plain text; raw HTML is not accepted. Only works when the "
+					+ "user has allowed changes in Zotero.",
+				inputSchema: {
+					type: "object",
+					properties: {
+						key: { type: "string", description: "Key of the parent item." },
+						text: { type: "string", description: `Note content (up to ${MAX_NOTE_CHARS} characters).` },
+						format: { type: "string", enum: ["markdown", "text"], description: "Default markdown." }
+					},
+					required: ["key", "text"],
+					additionalProperties: false
+				},
+				annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+				handler: addNote
+			},
+			{
+				name: "organize_items",
+				title: "Tag items or add them to collections",
+				description: "Adds tags to items and/or adds items to existing collections, in My Library. Only adds: it never removes "
+					+ "tags or takes items out of collections, and it can't create collections. Up to 50 items per call. If a tag "
+					+ "differs only in case from one the library already uses, the existing spelling is used. Check list_tags first to "
+					+ "reuse the library's vocabulary. Only works when the user has allowed changes in Zotero.",
+				inputSchema: {
+					type: "object",
+					properties: {
+						keys: keysSchema,
+						addTags: { type: "array", items: { type: "string" }, maxItems: 20 },
+						addToCollections: { type: "array", items: { type: "string" }, maxItems: 10, description: "Collection keys (or exact names/paths) from list_collections." }
+					},
+					required: ["keys"],
+					additionalProperties: false
+				},
+				annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+				handler: organizeItems
+			},
+			{
+				name: "add_item",
+				title: "Add an item to Zotero",
+				description: "Adds items to My Library. Prefer an `identifier` (DOI, ISBN, arXiv ID, PMID, SSRN ID, or a link containing "
+					+ "one): Zotero looks it up with its own translators, the same as its 'Add Item by Identifier' button, so the "
+					+ "metadata is accurate. ALWAYS also pass the `title` you expect, so a wrong identifier is caught: if the "
+					+ "identifier resolves to a different work, nothing is added (status titleMismatch). If no lookup service knows "
+					+ "the identifier, or there is none, the item is built from `metadata` you supply (Zotero field names, e.g. "
+					+ "{itemType:'journalArticle', title, creators:[{firstName,lastName}], date, publicationTitle, volume, issue, pages, "
+					+ "DOI, url}) and tagged \"" + LLM_DATA_TAG + "\". For an article with no DOI (common for older articles), "
+					+ "give `metadata` only; its Extra field will say \"" + NO_DOI_NOTE + "\". The title check is fuzzy: typos and a "
+					+ "missing subtitle are fine.Search the library first: items already there are not added "
+					+ "again (status alreadyInLibrary) unless allowDuplicate. Zotero then tries to attach a PDF. Up to 10 items per "
+					+ "call via `items`. Only works when the user has allowed changes in Zotero.",
+				inputSchema: {
+					type: "object",
+					properties: {
+						identifier: { type: "string", description: "DOI, ISBN, arXiv ID, PMID (\"PMID: 123\"), SSRN ID (\"SSRN 123456\"), or a doi.org/arxiv.org/ssrn.com/pubmed link." },
+						title: { type: "string", description: "The title you expect; used to check the identifier." },
+						metadata: { type: "object", description: "Fallback item data in Zotero field names, used only when the identifier lookup finds nothing (or there is no identifier)." },
+						note: { type: "string", description: "Optional child note, in Markdown." },
+						items: {
+							type: "array", maxItems: 10,
+							items: {
+								type: "object",
+								properties: {
+									identifier: { type: "string" },
+									title: { type: "string" },
+									metadata: { type: "object" },
+									note: { type: "string" }
+								},
+								additionalProperties: false
+							},
+							description: "Several items at once (instead of the single-item fields)."
+						},
+						collections: { type: "array", items: { type: "string" }, maxItems: 10, description: "Existing collection keys or names to add the new items to." },
+						tags: { type: "array", items: { type: "string" }, maxItems: 20 },
+						findPDF: { type: "boolean", description: "Try to attach an open-access PDF (default true)." },
+						allowDuplicate: { type: "boolean", description: "Add even if an item with the same identifier exists (default false)." }
+					},
+					additionalProperties: false
+				},
+				annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+				handler: addItem
+			},
+			{
+				name: "update_fields",
+				title: "Edit an item's fields",
+				description: "Edits fields of one regular item in My Library, e.g. {fields: {date: '2021', pages: '12-30'}}. Field "
+					+ "names are Zotero's; general names like publicationTitle are mapped to the item type's own field. A field that "
+					+ "already has a value is only replaced with overwrite: true; nothing is changed if any field conflicts. `creators` "
+					+ "replaces the whole creator list (also needs overwrite if there are creators). Returns old and new values. Use "
+					+ "get_items first to see current values. Only works when the user has allowed changes in Zotero.",
+				inputSchema: {
+					type: "object",
+					properties: {
+						key: { type: "string" },
+						fields: { type: "object", description: "Field name -> new value. An empty string clears the field (needs overwrite)." },
+						creators: {
+							type: "array",
+							items: {
+								type: "object",
+								properties: {
+									firstName: { type: "string" },
+									lastName: { type: "string" },
+									name: { type: "string", description: "Single-field name, e.g. an organisation." },
+									creatorType: { type: "string", description: "Default: the type's main role, usually author." }
+								},
+								additionalProperties: false
+							}
+						},
+						overwrite: { type: "boolean", description: "Allow replacing values that are already set (default false)." }
+					},
+					required: ["key"],
+					additionalProperties: false
+				},
+				annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+				handler: updateFields
 			}
 		];
 
@@ -1404,7 +2355,8 @@ var ZMCPTools = (function () {
 				return def.handler(args || {});
 			},
 			// exposed for tests
-			_internal: { parseQuery, htmlToText, parseMultipartDate, assertReadOnly }
+			_internal: { parseQuery, htmlToText, parseMultipartDate, assertReadOnly, markdownToHtml, textToHtml, parseIdentifier,
+				titlesMatch, titleSimilarity, isbnsIn, LLM_DATA_TAG, NO_DOI_NOTE }
 		};
 	}
 

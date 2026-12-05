@@ -55,6 +55,21 @@ async function post(body, headers = {}) {
 	// Transport/security behaviour
 	assert.equal((await fetch(base + "/mcp")).status, 405, "GET /mcp should be 405");
 	assert.equal((await post({ jsonrpc: "2.0", id: 99, method: "ping" }, { Origin: "https://evil.example" })).status, 403, "foreign Origin should be 403");
+	assert.equal((await post({ jsonrpc: "2.0", id: 99, method: "ping" }, { Origin: "null" })).status, 403, "Origin: null should be 403");
+	assert.equal((await post({ jsonrpc: "2.0", id: 99, method: "ping" }, { "Content-Type": "text/plain; x=json" })).status, 415, "non-JSON content type should be 415");
+	assert.equal((await post({ jsonrpc: "2.0", id: 99, method: "ping" }, { "Content-Type": "application/json; charset=utf-8" })).status, 200, "JSON with charset should be accepted");
+
+	// Write tools: never writes here. With changes turned off (the default), they must refuse.
+	const names = list.json.result.tools.map(t => t.name);
+	for (const n of ["add_note", "organize_items", "add_item", "update_fields"]) assert.ok(names.includes(n), `${n} should be listed`);
+	if (!health.changesAllowed && s.items[0]) {
+		const r = await post({ jsonrpc: "2.0", id: 98, method: "tools/call", params: { name: "add_note", arguments: { key: s.items[0].key, text: "smoke" } } });
+		assert.ok(r.json.result.isError && /turned off/.test(r.json.result.content[0].text), "write tools must refuse while changes are off");
+		console.log("\nwrite tools refuse while changes are off: ok");
+	}
+	else {
+		console.log("\nchanges are allowed in this Zotero, so the refusal check was skipped (this test never writes)");
+	}
 	assert.equal((await post("{not json")).status, 400);
 	const big = await post({ jsonrpc: "2.0", id: 100, method: "tools/call", params: { name: "search_items", arguments: { query: "the", limit: 200, includeAbstract: true } } });
 	console.log(`\nlarge response: ${big.text.length} chars, status ${big.status}`);

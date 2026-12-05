@@ -1,7 +1,8 @@
 /* global Zotero, Services, Components, ChromeUtils */
 /*
  * HC Zotero MCP — bootstrap entry point.
- * Starts a read-only MCP server (Streamable HTTP) on 127.0.0.1:<port>/mcp.
+ * Starts an MCP server (Streamable HTTP) on 127.0.0.1:<port>/mcp. It is read-only unless the user
+ * turns on extensions.hc-zotero-mcp.allowWrites (Settings → HC Zotero MCP).
  */
 
 const PREF_PREFIX = "extensions.hc-zotero-mcp.";
@@ -31,7 +32,7 @@ async function startup({ id, version, rootURI }) {
 	const port = Zotero.Prefs.get(PREF_PREFIX + "port", true) || 37119;
 	const token = Zotero.Prefs.get(PREF_PREFIX + "token", true) || "";
 
-	const env = scope.ZMCPZoteroEnv.create({ pluginVersion: version });
+	const env = scope.ZMCPZoteroEnv.create({ pluginVersion: version, prefPrefix: PREF_PREFIX });
 	const tools = scope.ZMCPTools.create(env);
 	const protocol = scope.ZMCPProtocol.create({
 		tools,
@@ -43,7 +44,8 @@ async function startup({ id, version, rootURI }) {
 		token,
 		protocol,
 		log,
-		health: () => ({ status: "ok", server: "hc-zotero-mcp", version, endpoint: `http://127.0.0.1:${port}/mcp`, auth: !!token })
+		health: () => ({ status: "ok", server: "hc-zotero-mcp", version, endpoint: `http://127.0.0.1:${port}/mcp`, auth: !!token,
+			changesAllowed: env.writesEnabled() })
 	});
 	try {
 		server.start();
@@ -53,6 +55,16 @@ async function startup({ id, version, rootURI }) {
 			+ `Change ${PREF_PREFIX}port in Settings > Advanced > Config Editor and restart Zotero.`, true);
 	}
 	zmcp = { server };
+
+	// Settings pane (Zotero 7+) with the "allow changes" switch. Removed automatically on shutdown.
+	if (Zotero.PreferencePanes && Zotero.PreferencePanes.register) {
+		Zotero.PreferencePanes.register({
+			pluginID: id,
+			id: "hc-zotero-mcp-prefs",
+			label: "HC Zotero MCP",
+			src: rootURI + "content/preferences.xhtml"
+		}).catch(e => log(`Could not add the settings pane: ${e}`, true));
+	}
 }
 
 function shutdown() {

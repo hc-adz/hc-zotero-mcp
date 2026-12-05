@@ -1,0 +1,22 @@
+<vbox id="hc-zotero-mcp-prefs">
+	<groupbox>
+		<label><html:h2>Changes made by AI apps</html:h2></label>
+		<checkbox id="hc-zotero-mcp-allow-writes"
+			preference="extensions.hc-zotero-mcp.allowWrites"
+			label="Allow AI apps to add and edit items in My Library"
+			native="true"/>
+		<description>
+			When this is on, AI apps connected to HC Zotero MCP can add items (looked up by DOI, ISBN, arXiv,
+			PubMed or SSRN ID where possible), add notes, add tags, add items to existing collections, and edit
+			item fields. They can't delete anything, create collections, or change group libraries.
+		</description>
+		<description>
+			Items built from the AI's own data, because no lookup found them, are tagged "Created from LLM data".
+			Every change is recorded in hc-zotero-mcp/changes.jsonl in your Zotero data folder.
+		</description>
+		<description>
+			Changes sync like any other edit. In your AI app, set the add and edit tools to ask before each use.
+			Searching and reading work whether this is on or off. The change takes effect immediately.
+		</description>
+	</groupbox>
+</vbox>
